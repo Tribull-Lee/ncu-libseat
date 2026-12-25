@@ -1,0 +1,10 @@
+requests>=2.31
+websocket-client>=1.6
+psutil>=5.9
+# 独立（不依赖 DSH）的微信界面登录刷新：UIAutomation + Windows 本地 OCR
+uiautomation>=2.0.29
+winocr>=0.0.15
+Pillow>=10
+
+# 仅重新打包 exe 时需要
+pyinstaller>=6.10

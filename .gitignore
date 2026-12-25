@@ -1,0 +1,25 @@
+# 本机数据与凭据
+cookie.txt
+config.json
+history.json
+logs/
+startup-error.log
+
+# 构建产物
+build/
+dist/
+*.spec
+LibSeat.exe
+NCU-LibSeat.exe
+__pycache__/
+*.py[cod]
+
+# 临时文件
+shot*.png
+*.tmp
+
+# 抓包产物（含 Cookie / 个人信息，切勿提交）
+capture.log
+capture_resp.log
+tests/**/__pycache__/
+*.log
