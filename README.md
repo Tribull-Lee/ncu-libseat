@@ -6,6 +6,8 @@
 
 **下载：** [Windows 发行版（Releases）](https://github.com/Tribull-Lee/ncu-libseat/releases/latest)
 
+**第一次了解这个项目？** 可以看写给非技术读者的 [项目说明（Word）](docs/NCU-LibSeat-非技术说明.docx) · [PDF](docs/NCU-LibSeat-非技术说明.pdf) · [Markdown](docs/NCU-LibSeat-非技术说明.md)。
+
 ![登录后的真实主界面（账号姓名与日志已打码）](docs/screenshot-live.png)
 
 *真实账号登录后的主界面（姓名、学号与日志中的身份信息已打码）：顶部显示「已连接」「已登录」和「更新登录」；预约模式为「次日预约 · 17:00」；当前选中的 7 楼场馆显示 240 个可选座位，候选样例为 237、240、238。*
