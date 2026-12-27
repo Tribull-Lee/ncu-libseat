@@ -9,7 +9,7 @@ cd E:\lib_script\ncu-libseat
 py -I -m unittest discover -s tests
 ```
 
-结果：**Ran 47 tests — OK**（2026-12-27 新增「内存 Cookie 含控制字符候选」回归测试后）。
+结果：**Ran 48 tests — OK**（2026-12-27 新增「每个座位独立成项、合计最多 30 项」回归测试后）。
 
 覆盖：
 
@@ -81,3 +81,4 @@ unauth getCurrentUser (application/json;charset=UTF-8): 200 {"errors":[{"msg":"S
 * Windows 任务 `NCU-LibSeat-DailyTomorrow` 已改为每天 **16:45** 启动 `daily_task_wrapper.py`；原 DSH 16:45 定时任务已暂停。真实 17:00 提交仍待当天。
 * 主程序内「更新登录」：`server.py` 新增 `POST /api/refresh_login`，界面右上角新增按钮；它会后台调用同一套 `auto_refresh_login.py`，成功后重新校验登录并刷新场馆。已用重建后的 exe 对真实环境做过一次接口烟测（Cookie 仍在有效期内时返回 code 200 / login ok）；独立的桌面快捷方式已移除。
 * 2026-12-27 修复：微信进程内存里出现了两份同到期时间的 Cookie，其中一份含 12 个不可见的 NUL/控制字符，旧逻辑按 expireAt 最大选择时可能选中损坏候选，导致 `getCurrentUser` 返回 HTTP 400。现在扫描器只接受可打印 ASCII 的 Cookie，刷新模块会逐个候选调用官方登录接口验证后再写入，并已通过真实登录校验与 47 项测试。
+* 2026-12-27 交互调整：座位图每次只允许点选 1 个白色空位，加入后该座位单独成为一项，可重复添加，前端和后端均限制指定座位合计最多 30 项；旧版“一组多个座位”的配置会按原顺序自动拆成逐项。48 项测试通过，并已用真实页面确认旧配置拆成 9 个独立的「指定」项及 1 个「任意座位」。
