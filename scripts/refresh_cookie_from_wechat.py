@@ -49,6 +49,26 @@ def _jwt_claims(value):
         return {}
 
 
+def header_is_clean(header: str) -> bool:
+    """A Cookie header copied from process memory must be printable ASCII only.
+
+    Chrome's heap can contain partially-written request strings with NUL/control
+    bytes.  Such a header can still contain a parsable JWT with a future
+    expireAt, but the gateway rejects the malformed Cookie with HTTP 400.
+    """
+    if not isinstance(header, str) or not header or len(header) > 4000:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in header):
+        return False
+    for part in header.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part or not part.split("=", 1)[0].strip():
+            return False
+    return True
+
+
 def scan():
     if psutil is None:
         raise RuntimeError("需要 psutil；运行 py -I -m pip install -r requirements.txt")
@@ -104,6 +124,9 @@ def scan():
                                         hs = head.decode("latin1").strip()
                                     except Exception:
                                         hs = ""
+                                    if not header_is_clean(hs):
+                                        pos = i + 8
+                                        continue
                                     pairs = {}
                                     for p in hs.split(";"):
                                         if "=" in p:
