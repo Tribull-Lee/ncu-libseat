@@ -151,7 +151,7 @@
             <button class="btn small primary" id="btnAddPicked" disabled>加入座位偏好</button>
           </div>
         </div>
-        <p class="muted map-hint" id="mapHint">每次只点 1 个白色空位，点「加入座位偏好」后单独成为一项；可重复选择，合计最多 30 项。绿色「本人已约」、红色有人、灰色暂离、橙色监督都不能点。蓝色只是当前待加入的座位，尚未预约。</p>
+        <p class="muted map-hint" id="mapHint">一次可选 1 个或多个白色空位，点「加入座位偏好」后这一批成为一组；可继续添加下一组，合计最多 30 个座位，组内按点选顺序尝试。绿色「本人已约」、红色有人、灰色暂离、橙色监督都不能点。蓝色只是本次待加入的一组，尚未预约。</p>
       </div>
 
       <div class="card">
@@ -159,7 +159,7 @@
           <h2>座位偏好</h2>
           <button class="btn small primary-soft" id="btnAddPref">+ 添加偏好</button>
         </div>
-        <p class="muted">按顺序尝试：前面的抢不到会自动降级到下一项。 <span id="prefCount"></span></p>
+        <p class="muted">按组顺序尝试：先按第 1 组、第 2 组……的顺序，同一组内再按座位顺序；前面的抢不到才试下一个。 <span id="prefCount"></span></p>
         <ul class="pref-list" id="prefList"></ul>
         <div class="empty" id="prefEmpty">还没有偏好项，至少添加一个「任意座位」作为兜底。</div>
       </div>
@@ -221,7 +221,7 @@
     <div id="prefInputWrap">
       <label id="prefInputLabel" for="prefInput">座位名称</label>
       <input id="prefInput" placeholder="例如：A区-012">
-      <p class="muted" id="prefHint">与座位图上的名称一致；一次只添加 1 个座位，添加后可继续添加，合计最多 30 项。</p>
+      <p class="muted" id="prefHint">与座位图上的名称一致；多个用逗号或空格分隔。一次提交作为 1 组，组内按输入顺序尝试，合计最多 30 个座位。</p>
     </div>
     <div class="modal-actions">
       <button class="btn ghost" id="btnCancelPref">取消</button>
