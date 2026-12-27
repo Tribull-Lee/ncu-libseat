@@ -12,8 +12,8 @@
   - DSH 的 16:45 定时任务已停用；不需要 DSH、浏览器或选座窗口保持打开。
 * `scripts/daily_task_wrapper.py` → `scripts/auto_refresh_login.py`（最多尝试 2 次）→ `scripts/daily_tomorrow.py`。
   - `auto_refresh_login.py`：如果 `cookie.txt` 的 `Authorization` 已覆盖 `17:00 + cookie_expiry_margin_seconds`，直接跳过；否则恢复已登录的电脑版微信窗口 → 打开座位预约页（**服务号 → 底部「服务」→「座位预约」**；OCR 找「服务」位置）→ 点「明日预约」触发登录检查 → 点「登录已经失败，确认重新登录」的确定 → 等微信自己完成 OAuth → 从微信 webview 内存读取**当前** Cookie 写回 `cookie.txt`。**只读刷新，不提交预约。**
-  - `daily_tomorrow.py`：读取 `config.json` 当前的 `lib_id` 和 `seat_preferences` → 预取明日座位图 → 等 17:00 → 按 1→10 调 `prereserve.save`；40006 进入官方 WebSocket 排队后重发同一座位；成功后只读 `query prereserve` 复核。
-* **不要改 config 中的用户选择**：`lib_id`、`seat_preferences`（用户 2026-12-25 在桌面程序里选好的 10 个座位及顺序）由用户管理。`tomorrow_trigger_time="17:00:00"`、`tomorrow_advance_ms=0`、`prefetch_seconds=90`、`max_attempts=10`。
+- `daily_tomorrow.py`：读取 `config.json` 当前的 `lib_id` 和 `seat_preferences` → 预取明日座位图 → 等 17:00 → 按 1→N（最多 30）调 `prereserve.save`；40006 进入官方 WebSocket 排队后重发同一座位；成功后只读 `query prereserve` 复核。
+* **不要改 config 中的用户选择**：`lib_id`、`seat_preferences`（用户在桌面程序里选好的座位及顺序，最多 30 个）由用户管理。`tomorrow_trigger_time="17:00:00"`、`tomorrow_advance_ms=0`、`prefetch_seconds=90`、`max_attempts`（至少应等于优先座位数，最大 30）。
 * 日志在 `logs\`：`daily-wrapper-YYYYMMDD.log`、`auto-refresh-YYYYMMDD.log`、`daily-tomorrow-YYYYMMDD.log`。不要把这些日志（可能含姓名/学号信息）发到公开渠道。
 
 ## 前提条件（缺一不可）
