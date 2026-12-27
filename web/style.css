@@ -249,7 +249,7 @@ body {
 .pref-badge { flex: none; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--primary-weak); color: var(--primary); }
 .pref-badge.regex { background: #f3e8ff; color: #7c3aed; }
 .pref-badge.any { background: var(--green-weak); color: var(--green); }
-.pref-body { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.pref-body { flex: 1; min-width: 0; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
 .pref-actions { display: flex; gap: 2px; }
 .mini-btn {
   width: 26px; height: 26px; border-radius: 7px; border: 0; background: transparent;
@@ -470,8 +470,9 @@ body {
 .furn.bookshelf { background: #c7d2fe; }
 
 .picked-bar {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: flex-start; justify-content: space-between;
   gap: 12px; margin-top: 12px;
 }
-.picked-actions { display: flex; gap: 8px; }
+#pickedText { flex: 1; min-width: 0; line-height: 1.7; overflow-wrap: anywhere; }
+.picked-actions { display: flex; gap: 8px; flex: none; }
 .map-hint { margin: 8px 0 0; font-size: 12px; }
