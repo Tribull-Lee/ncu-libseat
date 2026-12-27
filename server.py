@@ -506,15 +506,19 @@ def validate_preferences(prefs) -> list[dict]:
             vals = [str(v).strip() for v in values if str(v).strip()]
             if not vals:
                 raise ValueError("指定座位偏好不能为空")
-            # 每个座位独立成一项；兼容旧版“一组多个座位”的配置并保持原顺序。
+            # 一次选择（一个 names 项）就是一组，组内保持原有座位顺序。
+            group = []
             for v in vals:
                 if v in seen_names:
                     continue
                 seen_names.add(v)
                 name_count += 1
                 if name_count > 30:
-                    raise ValueError("指定座位偏好最多 30 项")
-                clean.append({"mode": "names", "values": [v]})
+                    raise ValueError("指定座位合计最多 30 个（按组内座位数计算）")
+                group.append(v)
+            if not group:
+                raise ValueError("指定座位偏好没有新增座位")
+            clean.append({"mode": "names", "values": group})
         elif mode == "regex":
             pattern = str(p.get("pattern") or "")
             try:
