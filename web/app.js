@@ -142,13 +142,13 @@ function updateModeUi() {
   const tomorrow = S.bookingMode === "tomorrow";
   $("#modeSelect").value = S.bookingMode;
   $("#modeNote").textContent = tomorrow
-    ? "次日预约：每天 17:00 起用官方 prereserve.save 抢次日座位；点座位图上的白色空位可按点击顺序选最多 10 个优先座位。"
-    : "当天实时：开馆后使用官方 reserveSeat 抢当天现有空位；点白色空位可按顺序选最多 10 个优先座位。";
+    ? "次日预约：每天 17:00 起用官方 prereserve.save 抢次日座位；点座位图上的白色空位可按点击顺序选最多 30 个优先座位。"
+    : "当天实时：开馆后使用官方 reserveSeat 抢当天现有空位；点白色空位可按顺序选最多 30 个优先座位。";
   $("#btnStart").textContent = tomorrow ? "开始等待 17:00" : "开始等待";
   $("#btnNow").textContent = tomorrow ? "立即明日尝试" : "立即尝试";
   $("#mapHint").textContent = tomorrow
-    ? "明日预约模式：只点白色空位（最多 10 个，按点击顺序尝试）。点「加入座位偏好」会把它们设为最高优先级；红/灰/橙/绿不可点。"
-    : "当天实时模式：只点白色空位（最多 10 个，按点击顺序尝试）；绿色「本人已约」、红色有人、灰色暂离、橙色监督都不能点。蓝色只是本次待加入偏好，尚未预约。";
+    ? "明日预约模式：只点白色空位（最多 30 个，按点击顺序尝试）。点「加入座位偏好」会把它们设为最高优先级；红/灰/橙/绿不可点。"
+    : "当天实时模式：只点白色空位（最多 30 个，按点击顺序尝试）；绿色「本人已约」、红色有人、灰色暂离、橙色监督都不能点。蓝色只是本次待加入偏好，尚未预约。";
 }
 
 // ---------------------------------------------------------------- 轮询
@@ -646,7 +646,7 @@ function onMapClick(e) {
   if (idx >= 0) {
     S.mapSel.splice(idx, 1);
   } else {
-    if (S.mapSel.length >= 10) return toast("最多选 10 个座位", "warn");
+    if (S.mapSel.length >= 30) return toast("最多选 30 个座位", "warn");
     S.mapSel.push({ name, key: el.dataset.key || "" });
   }
   syncMapSelection();
