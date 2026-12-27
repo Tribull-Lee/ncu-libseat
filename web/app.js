@@ -96,7 +96,15 @@ async function boot() {
   try {
     const r = await api("/api/config");
     S.cfg = r.config;
+    const hadMergedSeats = Array.isArray(r.config?.seat_preferences) &&
+      r.config.seat_preferences.some((p) => p && p.mode === "names" &&
+        Array.isArray(p.values) && p.values.length > 1);
     applyConfig();
+    if (hadMergedSeats) {
+      // 把旧版“一组多个座位”的配置立即拆成逐座位的一项，保持原顺序。
+      const saved = await api("/api/config", { seat_preferences: S.prefs });
+      S.cfg = saved.config;
+    }
   } catch (e) {
     toast("读取配置失败：" + e.message, "error");
   }
@@ -142,13 +150,13 @@ function updateModeUi() {
   const tomorrow = S.bookingMode === "tomorrow";
   $("#modeSelect").value = S.bookingMode;
   $("#modeNote").textContent = tomorrow
-    ? "次日预约：每天 17:00 起用官方 prereserve.save 抢次日座位；点座位图上的白色空位可按点击顺序选最多 30 个优先座位。"
-    : "当天实时：开馆后使用官方 reserveSeat 抢当天现有空位；点白色空位可按顺序选最多 30 个优先座位。";
+    ? "次日预约：每天 17:00 起用官方 prereserve.save 抢次日座位；每次只点选 1 个白色空位，加入后单独成为一项；可重复添加，合计最多 30 项。"
+    : "当天实时：开馆后使用官方 reserveSeat 抢当天现有空位；每次只点选 1 个白色空位，加入后单独成为一项；可重复添加，合计最多 30 项。";
   $("#btnStart").textContent = tomorrow ? "开始等待 17:00" : "开始等待";
   $("#btnNow").textContent = tomorrow ? "立即明日尝试" : "立即尝试";
   $("#mapHint").textContent = tomorrow
-    ? "明日预约模式：只点白色空位（最多 30 个，按点击顺序尝试）。点「加入座位偏好」会把它们设为最高优先级；红/灰/橙/绿不可点。"
-    : "当天实时模式：只点白色空位（最多 30 个，按点击顺序尝试）；绿色「本人已约」、红色有人、灰色暂离、橙色监督都不能点。蓝色只是本次待加入偏好，尚未预约。";
+    ? "明日预约模式：每次只点 1 个白色空位，点「加入座位偏好」后单独成为一项；可重复选择，合计最多 30 项。红/灰/橙/绿不可点。"
+    : "当天实时模式：每次只点 1 个白色空位，加入后单独成为一项，合计最多 30 项；绿色「本人已约」、红色有人、灰色暂离、橙色监督都不能点。蓝色只是当前待加入的座位，尚未预约。";
 }
 
 // ---------------------------------------------------------------- 轮询
@@ -631,10 +639,24 @@ function renderSeatMap() {
 function updatePickedBar() {
   const n = S.mapSel.length;
   $("#pickedText").textContent = n
-    ? `已选 ${n} 个：${S.mapSel.map((x) => x.name).join("、")}`
+    ? `已选：${S.mapSel.map((x) => x.name).join("、")}（加入后单独成为 1 项）`
     : "未选座位";
   $("#btnAddPicked").disabled = n === 0;
   $("#btnClearPicked").disabled = n === 0;
+}
+
+function seatPreferenceCount() {
+  return S.prefs.reduce((n, p) => n + (p.mode === "names" && Array.isArray(p.values) ? p.values.length : 0), 0);
+}
+
+function ensureAttemptsForSeats() {
+  const total = seatPreferenceCount();
+  const input = $("#attemptsInput");
+  if ((Number(input.value) || 0) < total) input.value = Math.min(30, total);
+}
+
+function hasSeatPreference(name) {
+  return S.prefs.some((p) => p.mode === "names" && Array.isArray(p.values) && p.values.includes(String(name)));
 }
 
 function onMapClick(e) {
@@ -646,8 +668,10 @@ function onMapClick(e) {
   if (idx >= 0) {
     S.mapSel.splice(idx, 1);
   } else {
-    if (S.mapSel.length >= 30) return toast("最多选 30 个座位", "warn");
-    S.mapSel.push({ name, key: el.dataset.key || "" });
+    if (hasSeatPreference(name)) return toast("该座位已在座位偏好中", "warn");
+    if (seatPreferenceCount() >= 30) return toast("座位偏好最多 30 项，已加满", "warn");
+    // 一次只选一个座位；加入后会单独成为一项，重复操作可继续添加。
+    S.mapSel = [{ name, key: el.dataset.key || "" }];
   }
   syncMapSelection();
   updatePickedBar();
@@ -676,20 +700,27 @@ function syncMapSelection() {
 function addPickedToPrefs() {
   if (!S.mapSel.length) return;
   const vals = S.mapSel.map((x) => x.name);
-  // The picked seats are THE top-priority sequence: replace any older
-  // explicit "names" preferences, keep regex/any fallbacks below them.
-  const fallbacks = S.prefs.filter((p) => p.mode !== "names");
-  S.prefs = [{ mode: "names", values: vals }, ...fallbacks];
-  // 10 picked seats must all be attempted in priority order ("直到成功").
-  if ((Number($("#attemptsInput").value) || 0) < vals.length) {
-    $("#attemptsInput").value = vals.length;
+  const room = Math.max(0, 30 - seatPreferenceCount());
+  const add = vals.filter((v) => !hasSeatPreference(v)).slice(0, room)
+    .map((v) => ({ mode: "names", values: [v] }));
+  if (!add.length) {
+    S.mapSel = [];
+    renderSeatMap();
+    return toast(room <= 0 ? "座位偏好最多 30 项，已加满" : "该座位已在座位偏好中", "warn");
   }
+  // 每个座位单独成为一项，追加到「任意座位」兜底之前。
+  let at = S.prefs.findIndex((p) => p.mode === "any");
+  if (at < 0) at = S.prefs.length;
+  S.prefs.splice(at, 0, ...add);
+  const total = seatPreferenceCount();
+  // 让「最多尝试」至少覆盖全部已加入的优先座位（最大 30）。
+  ensureAttemptsForSeats();
   S.mapSel = [];
   renderPrefs();
   saveConfig();
   fetchLayout();
   renderSeatMap();
-  toast(`已将 ${vals.length} 个座位设为最高优先级（按点击顺序）`, "ok");
+  toast(`已添加 ${add.length} 项座位偏好，共 ${total}/30 项`, "ok");
 }
 
 // ---------------------------------------------------------------- 偏好
@@ -702,7 +733,8 @@ function normalizePrefs(p) {
     if (x.mode === "names") {
       const vals = (Array.isArray(x.values) ? x.values : [x.values])
         .map((v) => String(v).trim()).filter(Boolean);
-      if (vals.length) out.push({ mode: "names", values: vals });
+      // 兼容旧的「多项合并」格式：每一项座位拆成独立的一项。
+      vals.forEach((v) => out.push({ mode: "names", values: [v] }));
     } else if (x.mode === "regex" && x.pattern) {
       out.push({ mode: "regex", pattern: String(x.pattern) });
     } else if (x.mode === "any") {
@@ -719,7 +751,7 @@ function renderPrefs() {
     const li = document.createElement("li");
     li.className = "pref-item";
     const badge = p.mode === "names" ? "指定" : p.mode === "regex" ? "区域" : "任意";
-    const text = p.mode === "names" ? p.values.map((v, j) => `${j + 1}. ${v}`).join("  ")
+    const text = p.mode === "names" ? p.values.join("  ")
       : p.mode === "regex" ? p.pattern : "任意座位";
     li.innerHTML = `
       <span class="pref-index">${i + 1}</span>
@@ -733,6 +765,7 @@ function renderPrefs() {
     list.appendChild(li);
   });
   $("#prefEmpty").classList.toggle("hidden", S.prefs.length > 0);
+  $("#prefCount").textContent = `已添加指定座位 ${seatPreferenceCount()}/30`;
 }
 
 function openPrefModal() {
@@ -751,8 +784,8 @@ function syncPrefModal() {
   $("#prefInputWrap").classList.toggle("hidden", any);
   if (S.prefMode === "names") {
     $("#prefInputLabel").textContent = "座位名称";
-    $("#prefInput").placeholder = "例如：A区-012, A区-013";
-    $("#prefHint").textContent = "与座位图上的名称一致；多个用逗号分隔。";
+    $("#prefInput").placeholder = "例如：237";
+    $("#prefHint").textContent = "与座位图上的名称一致；一次只添加 1 个座位，添加后可继续添加，合计最多 30 项。";
   } else if (S.prefMode === "regex") {
     $("#prefInputLabel").textContent = "区域匹配规则（正则）";
     $("#prefInput").placeholder = "例如：^A区-";
@@ -767,7 +800,12 @@ function savePrefModal() {
   } else if (mode === "names") {
     const vals = $("#prefInput").value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
     if (!vals.length) return toast("请输入座位名称", "warn");
-    S.prefs.push({ mode: "names", values: vals });
+    if (vals.length > 1) return toast("一次只能添加一个座位，请逐个添加", "warn");
+    const v = vals[0];
+    if (hasSeatPreference(v)) return toast("该座位已在座位偏好中", "warn");
+    if (seatPreferenceCount() >= 30) return toast("座位偏好最多 30 项，已加满", "warn");
+    S.prefs.push({ mode: "names", values: [v] });
+    ensureAttemptsForSeats();
   } else {
     const pat = $("#prefInput").value.trim();
     if (!pat) return toast("请输入匹配规则", "warn");
