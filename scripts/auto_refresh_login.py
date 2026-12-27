@@ -33,6 +33,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import bot  # noqa: E402
 import cookie_utils  # noqa: E402
+import providers  # noqa: E402
 
 log = logging.getLogger("libseat")
 
@@ -509,24 +510,44 @@ def trigger_login_and_wait(hwnd: int, win, deadline: float):
 def refresh_cookie_from_memory(cfg, base: Path, target_ts, required: bool = True) -> bool:
     """Read the latest cookie from this user's WeChat webview and write cookie.txt."""
     import refresh_cookie_from_wechat as rcm
-    cands = [c for c in rcm.scan() if c["exp"] > time.time() + 30]
+    cands = [c for c in rcm.scan()
+             if c["exp"] > time.time() + 30 and rcm.header_is_clean(c.get("header", ""))]
     if not cands:
         if required:
             raise RefreshError("微信 webview 内存里没有找到授权 Cookie")
         log.warning("内存里没有找到有效授权 Cookie")
         return False
-    best = max(cands, key=lambda x: x["exp"])
     path = bot.resolve_cookie_path(base, cfg)
-    path.write_text(best["header"], encoding="utf-8")
-    _path, text, bundle = bot.load_cookie(base, cfg)
-    ok, why, _st = cookie_utils.check_cookie_window(bundle, cfg, target_ts)
-    exp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(best["exp"]))
-    log.info("已写入微信当前 Cookie（未显示值）；新 JWT expireAt=%s；覆盖目标 %s=%s%s",
-             exp, time.strftime("%H:%M:%S", time.localtime(target_ts)), ok,
-             "" if ok else "（" + why + "）")
-    if required and not ok:
-        raise RefreshError("刷新后的 Cookie 仍不满足 17:00 目标窗口：" + why)
-    return ok
+    last = ""
+    # Try all clean candidates, newest expiry first.  A heap string can contain
+    # a readable JWT but still be malformed (control bytes); never pick a
+    # candidate merely because its expireAt is the largest.
+    for cand in sorted(cands, key=lambda x: x["exp"], reverse=True):
+        header = cand["header"]
+        exp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cand["exp"]))
+        try:
+            me = bot.Client.from_config(cfg, header).me()
+            login_ok = not bot.err_code(me) and bool(providers.extract_user(me))
+        except Exception as exc:  # noqa: BLE001
+            login_ok = False
+            last = f"登录校验异常：{exc}"
+        if not login_ok:
+            last = last or f"Cookie 到期时间 {exp}，但登录校验未通过（{bot.err_msg(me)[:160]}）"
+            log.warning("忽略一个未通过登录校验的 Cookie 候选（expireAt=%s）", exp)
+            continue
+        path.write_text(header, encoding="utf-8")
+        _path, text, bundle = bot.load_cookie(base, cfg)
+        ok, why, _st = cookie_utils.check_cookie_window(bundle, cfg, target_ts)
+        log.info("已写入微信当前 Cookie（未显示值）；新 JWT expireAt=%s；覆盖目标 %s=%s%s",
+                 exp, time.strftime("%H:%M:%S", time.localtime(target_ts)), ok,
+                 "" if ok else "（" + why + "）")
+        if ok:
+            return True
+        last = why
+    if not required:
+        log.warning("未找到通过登录校验且覆盖目标的 Cookie：%s", last)
+        return False
+    raise RefreshError("微信当前 Cookie 未通过登录校验或目标窗口：" + last)
 
 
 def ensure_cookie(cfg, base: Path, args) -> int:
