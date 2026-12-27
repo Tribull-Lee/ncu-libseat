@@ -504,7 +504,7 @@ def validate_preferences(prefs) -> list[dict]:
             vals = [str(v).strip() for v in values if str(v).strip()]
             if not vals:
                 raise ValueError("指定座位偏好不能为空")
-            clean.append({"mode": "names", "values": vals[:20]})
+            clean.append({"mode": "names", "values": vals[:30]})
         elif mode == "regex":
             pattern = str(p.get("pattern") or "")
             try:
