@@ -70,6 +70,15 @@ class CookieAndConfigTests(unittest.TestCase):
         self.assertEqual(int(got), exp)
         self.assertEqual(source, "Netscape cookie 到期列")
 
+    def test_memory_cookie_header_rejects_control_bytes(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import refresh_cookie_from_wechat as rcm
+        good = "Hm_lvt_x=1; Authorization=abc.def.ghi"
+        self.assertTrue(rcm.header_is_clean(good))
+        self.assertFalse(rcm.header_is_clean(good.replace("=", "=\x00", 1)))
+        self.assertFalse(rcm.header_is_clean(good + "\r\nInjected: x"))
+        self.assertFalse(rcm.header_is_clean("badpart; Authorization=abc.def.ghi"))
+
     def test_jwt_expireAt_and_exp(self):
         exp_at = int(time.time() + 2000)
         b = cookie_utils.parse_cookie_text(
