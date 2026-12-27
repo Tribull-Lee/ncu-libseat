@@ -160,17 +160,20 @@ class ServerEndToEndTests(unittest.TestCase):
         self.assertEqual(traversal.status_code, 400)
         self.assertIn("cookie_file", traversal.json()["error"])
 
-    def test_seat_preferences_are_split_per_seat_and_capped_at_30(self):
+    def test_seat_preferences_keep_groups_and_cap_at_30_seats(self):
         app = self.app()
         saved = app.post("/api/config", {
-            "seat_preferences": [{"mode": "names", "values": ["A", "B", "C"]}, {"mode": "any"}],
+            "seat_preferences": [
+                {"mode": "names", "values": ["A", "B", "C"]},
+                {"mode": "names", "values": ["D", "E"]},
+                {"mode": "any"},
+            ],
         })
         self.assertEqual(saved.status_code, 200, saved.text)
         prefs = saved.json()["config"]["seat_preferences"]
         self.assertEqual(prefs, [
-            {"mode": "names", "values": ["A"]},
-            {"mode": "names", "values": ["B"]},
-            {"mode": "names", "values": ["C"]},
+            {"mode": "names", "values": ["A", "B", "C"]},
+            {"mode": "names", "values": ["D", "E"]},
             {"mode": "any"},
         ])
         too_many = app.post("/api/config", {
