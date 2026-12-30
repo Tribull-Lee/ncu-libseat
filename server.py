@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bot  # noqa: E402
 import cookie_utils  # noqa: E402
+import login_guard  # noqa: E402
 import providers  # noqa: E402
 
 
@@ -594,8 +595,9 @@ def api_refresh_login(_body):
     if state.busy:
         raise RuntimeError("当前正在执行抢座任务，请等它结束再更新登录")
     hm = datetime.now().strftime("%H:%M")
-    if "16:40" <= hm < "17:05":
-        raise RuntimeError("16:40–17:05 不要手动更新登录：16:45 的自动任务会刷新并等待 17:00，避免同时操作微信")
+    block_reason = login_guard.manual_refresh_block_reason(hm)
+    if block_reason:
+        raise RuntimeError(block_reason)
     if not _login_refresh_lock.acquire(blocking=False):
         raise RuntimeError("已经有一个登录更新正在进行，请稍候")
     try:
@@ -612,10 +614,10 @@ def api_refresh_login(_body):
             cp = subprocess.run(
                 [py, "-I", str(script), "--config", str(CONFIG_FILE), "--target-time", now],
                 cwd=str(APP_DIR), env=os.environ.copy(), capture_output=True,
-                text=True, encoding="utf-8", errors="replace", timeout=180,
+                text=True, encoding="utf-8", errors="replace", timeout=240,
             )
         except subprocess.TimeoutExpired as exc:
-            state.add_log("自动更新登录超时（180 秒）", "warning")
+            state.add_log("自动更新登录超时（240 秒）", "warning")
             raise RuntimeError("更新登录超时；请查看 logs 或确认微信窗口没有被挡住") from exc
         if cp.returncode != 0:
             lines = (cp.stdout or "").strip().splitlines()
@@ -881,6 +883,7 @@ def api_config(_body):
 def api_config_save(body):
     allowed = {
         "pushplus_token", "wecom_webhook", "cookie_file", "seat_preferences",
+        "wechat_exe", "login_refresh_failure_popup",
         "trigger_time", "advance_ms", "prefetch_seconds", "max_attempts",
         "tomorrow_trigger_time", "tomorrow_advance_ms", "booking_mode",
         "lib_id", "lib_type", "cookie_expires_at",
