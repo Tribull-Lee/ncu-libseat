@@ -20,6 +20,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 import logging
+import os
+import re
+import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -143,6 +147,137 @@ def prepare_window(hwnd: int):
     return w
 
 
+def _wechat_main_process_running() -> bool:
+    """True when the main Weixin/WeChat process (not a helper subprocess) exists."""
+    try:
+        import psutil
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            name = str(proc.info.get("name") or "").lower()
+            if name not in ("weixin.exe", "wechat.exe"):
+                continue
+            cmdline = proc.info.get("cmdline") or []
+            if not any(str(x).lower().startswith("--type=") for x in cmdline):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def find_wechat_exe(cfg=None):
+    """Locate the installed PC WeChat executable without requiring PATH setup.
+
+    Order: explicit config/env, Windows uninstall registry, running process,
+    common install folders.  Returns None if no executable can be found.
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    raw_candidates = [
+        os.environ.get("LIBSEAT_WECHAT_EXE") or "",
+        str(cfg.get("wechat_exe") or ""),
+    ]
+    candidates = []
+    for raw in raw_candidates:
+        raw = raw.strip().strip('"')
+        if raw:
+            candidates.append(Path(os.path.expandvars(os.path.expanduser(raw))))
+    try:
+        import winreg
+        for hive, subkey in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Tencent\Weixin"),
+            (winreg.HKEY_CURRENT_USER, r"Software\Tencent\WeChat"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Tencent\Weixin"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Tencent\WeChat"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Tencent\Weixin"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Tencent\WeChat"),
+        ):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    install, _ = winreg.QueryValueEx(key, "InstallPath")
+                for exe_name in ("Weixin.exe", "WeChat.exe"):
+                    candidates.append(Path(str(install)) / exe_name)
+            except OSError:
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import psutil
+        for proc in psutil.process_iter(["name", "exe"]):
+            if str(proc.info.get("name") or "").lower() in ("weixin.exe", "wechat.exe"):
+                if proc.info.get("exe"):
+                    candidates.append(Path(str(proc.info["exe"])))
+    except Exception:  # noqa: BLE001
+        pass
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_name)
+        if not base:
+            continue
+        for sub in ("Tencent/Weixin", "Tencent/WeChat", "Weixin", "WeChat"):
+            for exe_name in ("Weixin.exe", "WeChat.exe"):
+                candidates.append(Path(base) / sub / exe_name)
+    for exe_name in ("Weixin.exe", "WeChat.exe"):
+        try:
+            found = shutil.which(exe_name)
+        except Exception:  # noqa: BLE001
+            found = None
+        if found:
+            candidates.append(Path(found))
+    seen = set()
+    for candidate in candidates:
+        try:
+            key = str(candidate.resolve()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_file():
+                return candidate
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def ensure_wechat_window(cfg=None, start_timeout: float = 30.0) -> int:
+    """Find the main WeChat window; launch PC WeChat first if it is closed."""
+    try:
+        return find_wechat_hwnd()
+    except RefreshError as exc:
+        log.info("%s；检查电脑版微信是否正在运行", exc)
+    running = _wechat_main_process_running()
+    if not running:
+        exe = find_wechat_exe(cfg)
+        if exe is None:
+            raise RefreshError(
+                "找不到电脑版微信窗口，也无法自动定位 Weixin.exe；"
+                "请先手动打开微信，或在 config.json 的 wechat_exe 填写完整路径"
+            )
+        log.info("未检测到电脑版微信主进程，尝试自动启动：%s", exe)
+        try:
+            subprocess.Popen(
+                [str(exe)], cwd=str(exe.parent),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RefreshError(f"自动启动电脑版微信失败：{exc}") from exc
+    else:
+        log.info("检测到电脑版微信主进程，等待主窗口出现")
+    deadline = time.time() + max(1.0, float(start_timeout))
+    while time.time() < deadline:
+        time.sleep(0.5)
+        try:
+            hwnd = find_wechat_hwnd()
+            log.info("电脑版微信窗口已就绪")
+            return hwnd
+        except RefreshError:
+            continue
+    raise RefreshError(
+        "已尝试启动电脑版微信，但在等待时间内没有出现主窗口；"
+        "请检查是否被扫码登录、入口封面或安全提示挡住"
+    )
+
+
 def _iter_controls(root, limit: int = 7000):
     """Iterative DFS over the UIA tree (small helper, no external walker)."""
     stack = [root]
@@ -216,25 +351,37 @@ def _wait_for(root, name: str, timeout: float = 12.0):
 def wechat_top_windows():
     """All relevant top-level WeChat windows (main Qt + WeChatAppEx WebViews)."""
     auto = _uia()
-    out = []
-    for c in auto.GetRootControl().GetChildren():
+    for attempt in range(3):
         try:
-            if (c.ControlTypeName == "WindowControl" and (c.Name or "") == "微信"
-                    and (str(c.ClassName or "").startswith("Qt5")
-                         or str(c.ClassName or "") == "Chrome_WidgetWin_0")):
-                out.append(c)
-        except Exception:
-            pass
-    return out
+            out = []
+            for c in auto.GetRootControl().GetChildren():
+                try:
+                    if (c.ControlTypeName == "WindowControl" and (c.Name or "") == "微信"
+                            and (str(c.ClassName or "").startswith("Qt5")
+                                 or str(c.ClassName or "") == "Chrome_WidgetWin_0")):
+                        out.append(c)
+                except Exception:  # noqa: BLE001
+                    continue
+            return out
+        except Exception as exc:  # noqa: BLE001
+            log.debug("读取微信顶层窗口失败（第 %d 次）：%s", attempt + 1, exc)
+            time.sleep(0.2)
+    return []
 
 
 def find_any_control(name: str):
     """The seat page may be in the main Qt window's right pane OR in a
     detached WeChatAppEx search window.  Search every current WeChat window."""
-    for w in wechat_top_windows():
-        c = _find_control(w, name)
-        if c is not None:
-            return c
+    for attempt in range(3):
+        try:
+            for w in wechat_top_windows():
+                c = _find_control(w, name)
+                if c is not None:
+                    return c
+            return None
+        except Exception as exc:  # noqa: BLE001
+            log.debug("查找微信控件「%s」暂时失败（第 %d 次）：%s", name, attempt + 1, exc)
+            time.sleep(0.2)
     return None
 
 
@@ -246,6 +393,20 @@ def wait_any_control(name: str, timeout: float = 12.0):
             return c
         time.sleep(0.35)
     return None
+
+
+def log_wechat_window_state(prefix: str = "等待官方服务入口中"):
+    """Log only a small set of navigation-related texts, never chat contents."""
+    try:
+        dbg = []
+        for tw in wechat_top_windows():
+            kws = [x for x in _short_texts(tw, 200)
+                   if any(k in x for k in ("搜一搜", "搜索", "座位预约", "南昌大学",
+                                           "服务", "登录已经失败", "明日预约"))][:8]
+            dbg.append((int(tw.NativeWindowHandle), str(tw.ClassName)[:18], kws))
+        log.info("%s：%s", prefix, dbg)
+    except Exception as exc:  # noqa: BLE001
+        log.info("%s时读取窗口失败：%s", prefix, exc)
 
 
 def _client_click(hwnd: int, x: int, y: int, wait: float = 0.35):
@@ -308,7 +469,9 @@ def _short_texts(root, limit: int = 300):
 
 # ---------------------------------------------------------------- the official UI path
 
-def _ocr_find_in_window(hwnd: int, wanted: str, *, bottom_fraction: float = 0.32):
+def _ocr_find_in_window(hwnd: int, wanted: str, *,
+                        bottom_fraction: float = 0.32,
+                        allow_extra: bool = False):
     """Find visible Chinese text by local Windows OCR (for the custom Qt
     bottom menu, which is not exposed to UIA). Returns absolute screen point."""
     import winocr
@@ -337,7 +500,11 @@ def _ocr_find_in_window(hwnd: int, wanted: str, *, bottom_fraction: float = 0.32
             text = "".join(w["text"] for w in words).replace(" ", "")
             # Exact normalized text only.  "服务" must not match the sidebar's
             # "服务号" row (which sits in the same bottom OCR crop on tall windows).
-            if text != wanted:
+            if allow_extra:
+                if not (text == wanted or (text.startswith(wanted)
+                                            and len(text) <= len(wanted) + 8)):
+                    continue
+            elif text != wanted:
                 continue
             boxes = []
             for w in words:
@@ -357,11 +524,87 @@ def _ocr_find_in_window(hwnd: int, wanted: str, *, bottom_fraction: float = 0.32
     return None
 
 
-def _wait_for_seat_page(timeout: float = 15.0) -> bool:
+def _wechat_window_handles():
+    handles = []
+    try:
+        for w in wechat_top_windows():
+            hwnd = int(w.NativeWindowHandle or 0)
+            if hwnd and hwnd not in handles:
+                handles.append(hwnd)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        main = find_wechat_hwnd()
+        if main not in handles:
+            handles.insert(0, main)
+    except Exception:  # noqa: BLE001
+        pass
+    return handles
+
+
+def _ocr_find_wechat_text(wanted: str, *, allow_extra: bool = False):
+    """Search visible WeChat windows by local OCR for a navigation label."""
+    for hwnd in _wechat_window_handles():
+        try:
+            found = _ocr_find_in_window(
+                hwnd, wanted, bottom_fraction=1.0, allow_extra=allow_extra
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("OCR 查找「%s」失败（窗口 0x%X）：%s", wanted, hwnd, exc)
+            continue
+        if found is not None:
+            return found
+    return None
+
+
+def find_seat_entry(allow_ocr: bool = True):
+    """Return ('uia', control) or ('ocr', point/tuple) for 座位预约, or None."""
+    control = find_any_control("座位预约")
+    if control is not None:
+        return "uia", control
+    if allow_ocr:
+        point = _ocr_find_wechat_text("座位预约", allow_extra=True)
+        if point is not None:
+            return "ocr", point
+    return None
+
+
+def click_seat_entry(entry) -> None:
+    kind, obj = entry
+    if kind == "uia":
+        _click_control(obj)
+    else:
+        auto = _uia()
+        auto.Click(int(obj[0]), int(obj[1]), waitTime=0.4)
+
+
+def wait_seat_entry(timeout: float = 30.0, ocr_interval: float = 1.5):
+    """Wait for 座位预约 using UIA plus a throttled local-OCR fallback."""
     end = time.time() + timeout
+    next_ocr = 0.0
+    while time.time() < end:
+        entry = find_seat_entry(allow_ocr=False)
+        if entry is not None:
+            return entry
+        if time.time() >= next_ocr:
+            entry = find_seat_entry(allow_ocr=True)
+            if entry is not None:
+                return entry
+            next_ocr = time.time() + ocr_interval
+        time.sleep(0.3)
+    return None
+
+
+def _wait_for_seat_page(timeout: float = 25.0) -> bool:
+    end = time.time() + timeout
+    next_ocr = 0.0
     while time.time() < end:
         if find_any_control("明日预约") is not None or find_any_control("登录已经失败") is not None:
             return True
+        if time.time() >= next_ocr:
+            if _seat_page_present(allow_ocr=True):
+                return True
+            next_ocr = time.time() + 2.5
         time.sleep(0.35)
     return False
 
@@ -370,7 +613,7 @@ def navigate_via_service_menu(hwnd: int) -> bool:
     """Correct path: 服务号（南昌大学图书馆）→ bottom「服务」→「座位预约」."""
     shot = None
     try:
-        shot = _ocr_find_in_window(hwnd, "服务", bottom_fraction=0.25)
+        shot = _ocr_find_in_window(hwnd, "服务", bottom_fraction=0.32)
     except Exception as exc:  # noqa: BLE001
         log.warning("OCR 查找「服务」失败：%s", exc)
     if shot is not None:
@@ -378,25 +621,27 @@ def navigate_via_service_menu(hwnd: int) -> bool:
         log.info("OCR 在底部菜单找到「%s」@(%s,%s)，点击", text[:30], cx, cy)
         force_foreground(hwnd)
         _uia().Click(int(cx), int(cy), waitTime=0.4)
-        seat = wait_any_control("座位预约", 12.0)
+        seat = wait_seat_entry(30.0)
         if seat is not None:
-            _click_control(seat)
-            log.info("点击服务菜单中的「座位预约」")
-            return _wait_for_seat_page(15.0)
-        log.warning("点击服务菜单后没有找到「座位预约」入口")
+            click_seat_entry(seat)
+            log.info("点击服务菜单中的「座位预约」（识别方式=%s）", seat[0])
+            return _wait_for_seat_page(25.0)
+        log.warning("点击服务菜单后 30 秒内没有识别到「座位预约」入口")
+        log_wechat_window_state("点击服务后仍未识别到入口")
     return False
 
 
 def navigate_via_search(hwnd: int, win):
     """Fallback: global search 南昌大学图书馆 → 服务 panel → 座位预约."""
     log.info("微信预约页未打开，准备走官方公众号搜索入口")
-    # Global search field of the main WeChat window.  Typing here searches all
-    # chats/accounts and opens the official 搜一搜 page (sometimes in a
-    # detached WeChatAppEx window).
-    _client_click(hwnd, 150, 54)
-    time.sleep(0.2)
-    _clipboard_paste("南昌大学图书馆")
+    # Ctrl+F focuses WeChat's global search box reliably regardless of window
+    # geometry/DPI.  The old fixed coordinate click silently failed when the
+    # window was resized or the layout changed.
+    force_foreground(hwnd)
     auto = _uia()
+    auto.SendKeys("{Ctrl}f", waitTime=0.2)
+    time.sleep(0.35)
+    _clipboard_paste("南昌大学图书馆")
     auto.SendKeys("{Enter}", waitTime=0.5)
     log.info("已提交微信搜一搜：南昌大学图书馆")
 
@@ -404,14 +649,33 @@ def navigate_via_search(hwnd: int, win):
     # panel in a detached WeChatAppEx window.  Some WeChat versions show an
     # intermediate "搜一搜" search page with a real ButtonControl named 搜索;
     # handle both states without sending a second Enter (which would reset it).
-    seat = None
+    seat_entry = None
     search_clicked = False
-    end = time.time() + 20.0
+    end = time.time() + 30.0
     last_dbg = 0.0
+    next_ocr = 0.0
+    next_service_check = time.time() + 2.5
+    service_tried = False
     while time.time() < end:
-        seat = find_any_control("座位预约")
-        if seat is not None:
+        seat_entry = find_seat_entry(allow_ocr=False)
+        if seat_entry is not None:
             break
+        if time.time() >= next_ocr:
+            seat_entry = find_seat_entry(allow_ocr=True)
+            if seat_entry is not None:
+                break
+            next_ocr = time.time() + 1.5
+        if not service_tried and time.time() >= next_service_check:
+            next_service_check = time.time() + 3.0
+            # With the current WeChat UI the exact-account search opens the
+            # 服务号 chat in the main pane; 座位预约 then sits under the bottom
+            # 「服务」 popup rather than directly on the search page.
+            if (_ocr_find_wechat_text("我的图书馆")
+                    or _ocr_find_wechat_text("南昌大学图书馆")):
+                service_tried = True
+                log.info("搜一搜已打开南昌大学图书馆账号，改走底部「服务」菜单")
+                if navigate_via_service_menu(hwnd):
+                    return
         search_btn = find_any_control("搜索")
         if (search_btn is not None and not search_clicked
                 and search_btn.ControlTypeName.lower().startswith("button")):
@@ -420,29 +684,35 @@ def navigate_via_search(hwnd: int, win):
             log.info("点击「搜索」")
         if time.time() - last_dbg > 3:
             last_dbg = time.time()
-            try:
-                dbg = []
-                for tw in wechat_top_windows():
-                    kws = [x for x in _short_texts(tw, 200)
-                           if any(k in x for k in ("搜一搜", "搜索", "座位预约", "南昌大学"))][:6]
-                    dbg.append((int(tw.NativeWindowHandle), str(tw.ClassName)[:18], kws))
-                log.info("等待官方服务入口中：%s", dbg)
-            except Exception as exc:  # noqa: BLE001
-                log.info("等待入口时读取窗口失败：%s", exc)
+            log_wechat_window_state("等待官方服务入口中")
         time.sleep(0.35)
-    if seat is None:
-        seat = wait_any_control("座位预约", timeout=5.0)
-    if seat is None:
+    if seat_entry is None:
+        seat_entry = wait_seat_entry(8.0)
+    if seat_entry is None:
         # Fallback for a result card: click the library account name.
         acct = wait_any_control("南昌大学图书馆", timeout=5.0)
         if acct is not None:
             _click_control(acct)
             time.sleep(1.0)
-            seat = wait_any_control("座位预约", timeout=8.0)
-    if seat is None:
-        raise RefreshError("找不到「座位预约」入口（微信页面结构可能变化）")
-    _click_control(seat)
-    log.info("点击「座位预约」")
+            seat_entry = wait_seat_entry(12.0)
+    if seat_entry is None:
+        acct_point = _ocr_find_wechat_text("南昌大学图书馆")
+        if acct_point is not None:
+            _uia().Click(int(acct_point[0]), int(acct_point[1]), waitTime=0.4)
+            time.sleep(1.0)
+            seat_entry = wait_seat_entry(12.0)
+    if seat_entry is None:
+        # Last chance: the search may have left the official account chat open.
+        if navigate_via_service_menu(hwnd):
+            return
+    if seat_entry is None:
+        log_wechat_window_state("搜索公众号后仍未识别到入口")
+        raise RefreshError(
+            "已尝试服务菜单和微信搜一搜，但自动识别在超时内没有找到「座位预约」入口"
+            "（不代表入口不存在；可能是页面加载慢、窗口被遮挡或微信未停在正确页面）"
+        )
+    click_seat_entry(seat_entry)
+    log.info("点击「座位预约」（识别方式=%s）", seat_entry[0])
 
 
 def navigate_to_seat_page(hwnd: int, win):
@@ -453,13 +723,32 @@ def navigate_to_seat_page(hwnd: int, win):
     navigate_via_search(hwnd, win)
 
 
-def _seat_page_present(win=None) -> bool:
-    return (find_any_control("明日预约") is not None or
-            find_any_control("登录已经失败") is not None)
+def _seat_page_present(win=None, *, allow_ocr: bool = False) -> bool:
+    if (find_any_control("明日预约") is not None or
+            find_any_control("登录已经失败") is not None):
+        return True
+    if allow_ocr:
+        return bool(
+            _ocr_find_wechat_text("明日预约", allow_extra=True)
+            or _ocr_find_wechat_text("登录已经失败", allow_extra=True)
+        )
+    return False
 
 
-def _click_login_confirm(win) -> bool:
+def _login_failure_visible(*, allow_ocr: bool = False) -> bool:
+    if find_any_control("登录已经失败") is not None:
+        return True
+    return bool(allow_ocr and _ocr_find_wechat_text("登录已经失败", allow_extra=True))
+
+
+def _click_login_confirm(win, *, allow_ocr: bool = False) -> bool:
     btn = find_any_control("确定") if win is None else _find_control(win, "确定")
+    if btn is None and allow_ocr:
+        point = _ocr_find_wechat_text("确定")
+        if point is not None:
+            log.info("OCR 找到「登录已经失败，确认重新登录」的确定按钮，点击")
+            _uia().Click(int(point[0]), int(point[1]), waitTime=0.4)
+            return True
     if btn is None:
         return False
     log.info("点击「登录已经失败，确认重新登录」的确定按钮")
@@ -470,27 +759,38 @@ def _click_login_confirm(win) -> bool:
 def trigger_login_and_wait(hwnd: int, win, deadline: float):
     """在已过期的预约页唤醒官方微信 OAuth，等到返回登录后的页面。"""
     # If the page was freshly opened, the failure modal is already present.
-    if find_any_control("登录已经失败") is not None:
-        _click_login_confirm(None)
+    if _login_failure_visible(allow_ocr=True):
+        _click_login_confirm(None, allow_ocr=True)
     else:
         tile = find_any_control("明日预约")
         if tile is None:
-            return False
-        # Clicking the ordinary 明日预约 tile only opens a page (no booking is
-        # submitted). With an expired Authorization it triggers the login dialog.
-        log.info("点击「明日预约」以触发登录检查（不会提交预约）")
-        _click_control(tile)
+            point = _ocr_find_wechat_text("明日预约", allow_extra=True)
+            if point is None:
+                return False
+            log.info("OCR 找到「明日预约」，点击以触发登录检查（不会提交预约）")
+            _uia().Click(int(point[0]), int(point[1]), waitTime=0.4)
+        else:
+            # Clicking the ordinary 明日预约 tile only opens a page (no booking is
+            # submitted). With an expired Authorization it triggers the login dialog.
+            log.info("点击「明日预约」以触发登录检查（不会提交预约）")
+            _click_control(tile)
         # The API round-trip that reveals 40001 can take a moment. Poll instead
         # of checking once after only 0.8 s.
-        dlg = None
+        dlg = False
         end = time.time() + 8.0
+        next_ocr = 0.0
         while time.time() < end:
-            dlg = find_any_control("登录已经失败")
-            if dlg is not None:
+            if _login_failure_visible(allow_ocr=False):
+                dlg = True
                 break
+            if time.time() >= next_ocr:
+                if _login_failure_visible(allow_ocr=True):
+                    dlg = True
+                    break
+                next_ocr = time.time() + 2.0
             time.sleep(0.35)
-        if dlg is not None:
-            _click_login_confirm(None)
+        if dlg:
+            _click_login_confirm(None, allow_ocr=True)
         else:
             # Another visible message (e.g. "不在预约时间内") means the login
             # was still valid; no new token can be minted until it expires.
@@ -498,10 +798,17 @@ def trigger_login_and_wait(hwnd: int, win, deadline: float):
 
     # After 确定, WeChat performs the OAuth redirect itself. Wait for the
     # authenticated page (首页 with 明日预约) or until the script deadline.
+    next_ocr = 0.0
     while time.time() < deadline:
         time.sleep(0.8)
-        if find_any_control("明日预约") is not None and find_any_control("登录已经失败") is None:
+        if (find_any_control("明日预约") is not None
+                and not _login_failure_visible(allow_ocr=False)):
             return True
+        if time.time() >= next_ocr:
+            if (_ocr_find_wechat_text("明日预约", allow_extra=True)
+                    and not _login_failure_visible(allow_ocr=True)):
+                return True
+            next_ocr = time.time() + 2.0
     return False
 
 
@@ -559,24 +866,23 @@ def ensure_cookie(cfg, base: Path, args) -> int:
         log.info("现有 Cookie 已覆盖 %s 窗口，无需界面刷新", args.target_time)
         return 0
     log.info("Cookie 不满足 %s 目标窗口：%s；开始独立刷新微信登录", args.target_time, why0)
-    hwnd = find_wechat_hwnd()
+    hwnd = ensure_wechat_window(cfg)
     win = prepare_window(hwnd)
     if not _seat_page_present(win):
+        log_wechat_window_state("当前微信未停在座位预约页")
         navigate_to_seat_page(hwnd, win)
         # Wait for the page after click: either login failure dialog or 首页.
-        deadline = time.time() + 15
-        while time.time() < deadline and not _seat_page_present(win):
-            time.sleep(0.5)
-        if not _seat_page_present(win):
-            raise RefreshError("打开座位预约页后既没有登录失败提示，也没有明日预约入口")
+        if not _wait_for_seat_page(25.0):
+            log_wechat_window_state("打开座位预约页后")
+            raise RefreshError("打开座位预约页后既没有识别到登录失败提示，也没有识别到明日预约入口")
     if not trigger_login_and_wait(hwnd, win, time.time() + 30):
         # A stale page from before expiry may not surface its auth error on the
         # first click. Re-open it once through the normal service menu; a
         # freshly loaded page shows the official login-failed dialog at once.
         log.warning("首次点击未出现登录失败提示；通过服务号「服务」重新打开页面再试")
-        if navigate_via_service_menu(hwnd) and find_any_control("登录已经失败") is not None:
+        if navigate_via_service_menu(hwnd) and _login_failure_visible(allow_ocr=True):
             trigger_login_and_wait(hwnd, win, time.time() + 30)
-        elif find_any_control("登录已经失败") is None:
+        elif not _login_failure_visible(allow_ocr=True):
             log.warning("未出现登录失败提示（可能是当前登录尚未过期，无法签新 JWT）")
     # The OAuth response is asynchronous; retry the memory read briefly.
     last = ""
@@ -588,6 +894,41 @@ def ensure_cookie(cfg, base: Path, args) -> int:
             last = str(exc)
             time.sleep(0.8)
     raise RefreshError("微信登录刷新后仍未读到覆盖目标的 Cookie：" + last)
+
+
+def capture_failure_screenshot(base: Path):
+    """Save local-only diagnostic screenshots of visible WeChat windows."""
+    try:
+        from PIL import ImageGrab
+        logs = base / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        saved = []
+        for idx, hwnd in enumerate(_wechat_window_handles()[:3], start=1):
+            try:
+                left, top, right, bottom = _window_area(hwnd)
+                if right - left < 80 or bottom - top < 80:
+                    continue
+                if left < -10000 or top < -10000:
+                    continue
+                image = ImageGrab.grab(bbox=(int(left), int(top), int(right), int(bottom)))
+                path = logs / f"login-refresh-fail-{stamp}-{idx}.png"
+                image.save(path)
+                saved.append(path.name)
+            except Exception:  # noqa: BLE001
+                continue
+        if saved:
+            log.info("已保存微信失败诊断截图（仅本地 logs，不会上传）：%s", "、".join(saved))
+        old = sorted(logs.glob("login-refresh-fail-*.png"),
+                     key=lambda p: p.stat().st_mtime, reverse=True)[9:]
+        for path in old:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        log_wechat_window_state("失败时微信窗口状态")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("保存失败诊断信息时出错：%s", exc)
 
 
 def main(argv=None):
@@ -617,6 +958,10 @@ def main(argv=None):
         log.info("独立刷新结束，退出码 %s", rc)
         return rc
     except Exception as exc:  # noqa: BLE001
+        try:
+            capture_failure_screenshot(base)
+        except Exception:  # noqa: BLE001
+            pass
         log.error("独立刷新失败：%s", exc)
         log.debug("traceback:\n%s", traceback.format_exc())
         return 2
