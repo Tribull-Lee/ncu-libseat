@@ -82,6 +82,11 @@ DEFAULT_CONFIG = {
     "seat_preferences": [{"mode": "any"}],
     "pushplus_token": "",
     "wecom_webhook": "",
+    # Optional explicit PC WeChat path for automatic login refresh. Empty means
+    # auto-discover via the Windows uninstall registry/common install folders.
+    "wechat_exe": "",
+    # Show a local Windows alert when the scheduled login refresh fails.
+    "login_refresh_failure_popup": True,
     "cookie_file": "cookie.txt",
     "cookie_expires_at": "",
     "cookie_expiry_margin_seconds": 300,
