@@ -28,6 +28,8 @@
   ],
   "pushplus_token": "",
   "wecom_webhook": "",
+  "wechat_exe": "",
+  "login_refresh_failure_popup": true,
   "cookie_file": "cookie.txt",
   "cookie_expires_at": "",
   "cookie_expiry_margin_seconds": 300,
