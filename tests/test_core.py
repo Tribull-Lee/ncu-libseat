@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 import bot
 import cookie_utils
+import login_guard
 import providers
 from tests.mock_server import FIXTURE
 
@@ -138,6 +139,28 @@ class CookieAndConfigTests(unittest.TestCase):
             bot.resolve_cookie_path(Path("C:/data"), make_cfg(cookie_file="C:/secret.txt"))
         self.assertEqual(bot.resolve_cookie_path(Path("C:/data"), make_cfg()),
                          Path("C:/data/cookie.txt").resolve())
+
+
+class LoginGuardTests(unittest.TestCase):
+    def test_only_daily_task_scripts_count_as_automatic(self):
+        for script in ("daily_task_wrapper.py", "auto_refresh_login.py", "daily_tomorrow.py"):
+            self.assertTrue(login_guard.command_invokes_auto_booking(
+                ["pythonw.exe", "-I", rf"E:\lib_script\ncu-libseat\scripts\{script}"]))
+        self.assertFalse(login_guard.command_invokes_auto_booking(
+            ["pythonw.exe", "-I", r"E:\lib_script\ncu-libseat\server.py"]))
+        self.assertFalse(login_guard.command_invokes_auto_booking(["notepad.exe", "notes.txt"]))
+        self.assertFalse(login_guard.command_invokes_auto_booking(None))
+
+    def test_manual_refresh_is_released_when_automatic_task_failed(self):
+        running = lambda: True
+        failed = lambda: False
+        self.assertEqual(login_guard.manual_refresh_block_reason("16:39", running), "")
+        self.assertIn("自动登录准备时段",
+                      login_guard.manual_refresh_block_reason("16:45", failed))
+        self.assertIn("正在运行",
+                      login_guard.manual_refresh_block_reason("16:47", running))
+        self.assertEqual(login_guard.manual_refresh_block_reason("16:47", failed), "")
+        self.assertEqual(login_guard.manual_refresh_block_reason("17:05", running), "")
 
 
 class SeatLogicTests(unittest.TestCase):
