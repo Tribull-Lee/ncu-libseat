@@ -52,7 +52,9 @@
 ### 微信登录态自动刷新
 
 - `Authorization` JWT 约 1 小时过期，Windows 任务计划程序每天 **16:45** 自动运行登录刷新：通过 UI Automation 和本地 OCR 操作已登录的电脑版微信，走「服务号 → 服务 → 座位预约 → 重新登录」的官方 OAuth 流程，再更新 `cookie.txt`。
-- 刷新完成后启动预约脚本，等待 **17:00** 提交；每天 16:45–17:05 期间禁止手动刷新，避免与自动任务同时操作微信。
+- 如果电脑版微信没有启动，会自动定位并启动它；查找入口时同时使用 UI Automation 和屏幕 OCR 兜底，点击「服务」后最多等待 30 秒。失败时会在 `logs/` 保存本地诊断截图（不上传），并由定时任务弹窗和推送提醒。
+- 每天 16:40–16:46 预留给 16:45 自动任务；之后只有自动刷新/预约进程确实仍在运行时才拦截手动更新。自动任务失败退出后，界面可立即手动「更新登录」补救，不必等到 17:05。
+- 刷新完成后启动预约脚本，等待 **17:00** 提交。
 - 主界面右上角提供 **「更新登录」** 按钮（接口 `/api/refresh_login`）：点击后同样调用官方 OAuth 刷新流程，并重新校验登录状态、刷新场馆列表。
 - 无需额外常驻程序；Cookie 仍有效时会跳过 OAuth，仅刷新登录状态。
 
@@ -134,7 +136,9 @@ py -I scripts/auto_refresh_login.py --config .\config.json
 | `advance_ms` / `prefetch_seconds` | `120` / `90` | 当天预约的提前量及预取图时间 |
 | `attempt_delay_ms` | `[80,150]` | 普通失败后到下一候选的随机延迟（毫秒） |
 | `cookie_expiry_margin_seconds` | `300` | Cookie 到期的安全余量 |
-| `pushplus_token` / `wecom_webhook` | 空 | 可选推送通道 |
+| `pushplus_token` / `wecom_webhook` | 空 | 可选推送通道；自动登录刷新失败时也会用于通知 |
+| `wechat_exe` | `""` | 可选，电脑版微信 `Weixin.exe` 的完整路径；留空时自动从注册表/常见目录查找 |
+| `login_refresh_failure_popup` | `true` | 定时登录刷新失败时是否显示本地 Windows 提醒弹窗 |
 
 场馆、Cookie 与全部配置项的详细说明见 [NCU_GUIDE.md](NCU_GUIDE.md)。
 
