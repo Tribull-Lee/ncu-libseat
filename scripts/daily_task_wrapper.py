@@ -15,11 +15,47 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(ROOT))
 
 
 def run(script: str, *extra: str) -> int:
     cmd = [sys.executable, "-I", str(SCRIPTS / script), *extra]
     return subprocess.call(cmd, cwd=str(ROOT))
+
+
+def _spawn_failure_popup(title: str, message: str) -> None:
+    """Show a non-blocking local Windows alert (the wrapper process can exit)."""
+    code = (
+        "import ctypes; "
+        f"ctypes.windll.user32.MessageBoxW(0, {message!r}, {title!r}, 0x50030)"
+    )
+    flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    subprocess.Popen(
+        [sys.executable, "-I", "-c", code], cwd=str(ROOT),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=flags, close_fds=True,
+    )
+
+
+def notify_refresh_failure() -> None:
+    message = (
+        "每天自动刷新微信登录失败，今天 17:00 的预约可能无法自动执行。\n\n"
+        "请立即打开 NCU-LibSeat，点击右上角「更新登录」。现在手动更新已允许；"
+        "如果仍失败，请先打开电脑版微信并停在图书馆座位预约页再试。"
+    )
+    cfg = {}
+    try:
+        import bot
+        cfg = bot.read_config(ROOT / "config.json")
+        bot.notify(cfg, "NCU LibSeat 登录刷新失败", message)
+    except Exception:  # noqa: BLE001
+        logging.exception("发送登录刷新失败通知时出错")
+    if bool(cfg.get("login_refresh_failure_popup", True)):
+        try:
+            _spawn_failure_popup("NCU LibSeat 登录刷新失败", message)
+        except Exception:  # noqa: BLE001
+            logging.exception("显示登录刷新失败弹窗时出错")
 
 
 def main() -> int:
@@ -48,6 +84,7 @@ def main() -> int:
             time.sleep(8)
     if rc != 0:
         logging.error("微信登录 Cookie 自动刷新失败，退出码 %s；不再启动抢座脚本。", rc)
+        notify_refresh_failure()
         return rc
     rc = run("daily_tomorrow.py", "--config", config)
     logging.info("daily_tomorrow.py 退出码 %s", rc)
