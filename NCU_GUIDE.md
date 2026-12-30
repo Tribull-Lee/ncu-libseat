@@ -248,6 +248,8 @@ py -I scripts\verify_ncu.py --match 材料机械能源 --scan-limit 3
 | `cookie_expiry_margin_seconds` | `300` | 到期前多少秒视为不安全 |
 | `require_known_cookie_expiry` | `false` | true 时，到期未知直接拒绝启动；想严格定时可改 true |
 | `pushplus_token` / `wecom_webhook` | `""` | 结果推送通道；留空只写页面/日志 |
+| `wechat_exe` | `""` | 可选，电脑版微信 `Weixin.exe` 的完整路径；留空时自动查找 |
+| `login_refresh_failure_popup` | `true` | 自动登录刷新失败时显示本地 Windows 提醒弹窗 |
 
 `config.json` 由页面自动保存；高级开关（`require_known_cookie_expiry`、`attempt_delay_ms`、`api.*` 等）可退出程序后用任意 UTF-8 编辑器改。数据文件默认在程序/脚本同目录；也可用环境变量 `LIBSEAT_DATA_DIR` 指向专用数据目录。
 
