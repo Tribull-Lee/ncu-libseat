@@ -73,7 +73,7 @@ class ScriptSmokeTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + "\n" + p.stderr)
         out = p.stdout + p.stderr
         self.assertIn("演练", out)
-        self.assertIn("未发送 reservation mutation", out)
+        self.assertIn("未发送预约请求", out)
         self.assertEqual(self.mock.state.reserve_calls, 0)
 
     def test_verify_script_list_mode(self):

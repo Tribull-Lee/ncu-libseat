@@ -36,7 +36,7 @@ const S = {
 
 const PHASE = {
   idle:     { eyebrow: "准备就绪", sub: "设置抢座时间，点「开始等待」", ring: "待机" },
-  checking: { eyebrow: "正在检查登录…", sub: "验证 Cookie 与账号状态", ring: "检查" },
+  checking: { eyebrow: "正在检查登录…", sub: "验证登录态与账号状态", ring: "检查" },
   waiting:  { eyebrow: "等待触发", sub: "倒计时结束自动发起预约", ring: "等待" },
   prefetch: { eyebrow: "正在获取座位图…", sub: "按偏好生成候选序列", ring: "准备" },
   grabbing: { eyebrow: "正在抢座…", sub: "按偏好顺序逐个尝试", ring: "抢座" },
@@ -142,13 +142,13 @@ function updateModeUi() {
   const tomorrow = S.bookingMode === "tomorrow";
   $("#modeSelect").value = S.bookingMode;
   $("#modeNote").textContent = tomorrow
-    ? "次日预约：每天 17:00 起用官方 prereserve.save 抢次日座位；每次可选 1 个或多个白色空位，点「加入座位偏好」后本次选择成为一组；可继续添加下一组，合计最多 30 个座位。"
-    : "当天实时：开馆后使用官方 reserveSeat 抢当天现有空位；每次可选 1 个或多个白色空位，点「加入座位偏好」后本次选择成为一组；可继续添加下一组，合计最多 30 个座位。";
+    ? "次日预约：每天 17:00–23:59 在新版「掌上南大」预约次日座位，提交时附带 resDate；先按组顺序、再按组内点选顺序尝试，最多 30 个指定座位。"
+    : "当天实时：通过新版「掌上南大」预约当天现有空位；先按组顺序、再按组内点选顺序尝试，最多 30 个指定座位。";
   $("#btnStart").textContent = tomorrow ? "开始等待 17:00" : "开始等待";
   $("#btnNow").textContent = tomorrow ? "立即明日尝试" : "立即尝试";
   $("#mapHint").textContent = tomorrow
-    ? "明日预约模式：一次可选 1 个或多个白色空位，点「加入座位偏好」后这一批成为一组；可继续添加下一组，合计最多 30 个座位，组内按点选顺序尝试。红/灰/橙/绿不可点。"
-    : "当天实时模式：一次可选 1 个或多个白色空位，点「加入座位偏好」后这一批成为一组；可继续添加下一组，合计最多 30 个座位。绿色「本人已约」、红色有人、灰色暂离、橙色监督都不能点。蓝色只是本次待加入的一组，尚未预约。";
+    ? "明日预约模式：一次可选 1 个或多个白色空位，点「加入座位偏好」后这一批成为一组；可继续添加下一组，合计最多 30 个座位，组内按点选顺序尝试。红/灰/绿不可点。"
+    : "当天实时模式：一次可选 1 个或多个白色空位，点「加入座位偏好」后这一批成为一组；可继续添加下一组，合计最多 30 个座位。绿色「已预约」、红色「已占用」、灰色「暂离」都不能点。蓝色只是本次待加入的一组，尚未预约。";
 }
 
 // ---------------------------------------------------------------- 轮询
@@ -173,11 +173,13 @@ function applyState(st) {
   S.cookieExpired = !!st.cookie_expired;
 
   const api = st.api || {};
-  const providerShort = api.provider === "ncu" ? "南昌大学 seat-lib" : (api.label || api.provider || "traceint");
+  const providerShort = api.provider === "ncu_zxsyy"
+    ? "南昌大学 · 掌上南大（新版）"
+    : api.provider === "ncu" ? "南昌大学 seat-lib（旧版）" : (api.label || api.provider || "traceint");
   $("#providerName").textContent = api.error ? "API 配置错误" : providerShort;
   $("#providerInfo").textContent = api.error
     ? api.error
-    : `${api.label || api.provider || ""} · ${api.base_url || ""} · ${api.graphql_url || ""}`;
+    : `${api.label || api.provider || ""} · ${api.api_url || api.graphql_url || api.base_url || ""}`;
 
   // 登录状态
   const login = st.login || {};
@@ -193,28 +195,32 @@ function applyState(st) {
     $("#loginText").textContent = "未检查登录";
   }
 
-  // Cookie 提示条：没有文件或 JWT 已过期时提醒
+  // 登录态提示条：没有文件或已过期时提醒
   S.cookieExp = st.cookie_exp || 0;
   const expired = S.cookieKnown && S.cookieExp && S.cookieExp * 1000 <= Date.now();
   const banner = $("#cookieBanner");
   const bannerTitle = $("#cookieBannerTitle");
   const bannerText = $("#cookieBannerText");
   const apiHost = String(api.base_url || "座位预约系统").replace(/^https?:\/\//, "");
-  const apiUrl = api.graphql_url || "";
+  const isNewApi = api.auth_mode === "token";
   if (S.dismissedBanner) {
     banner.classList.add("hidden");
   } else if (!st.has_cookie) {
     banner.classList.remove("hidden");
-    bannerTitle.textContent = "还没检测到 Cookie";
-    bannerText.innerHTML = `在微信里打开图书馆座位预约页面，用 Fiddler 抓取 <code>${esc(apiHost)}</code> 的座位请求（<code>POST ${esc(apiUrl || "/index.php/graphql/")}</code>），复制整段 <code>Cookie</code> 请求头写入程序目录下的 <code>cookie.txt</code>。`;
+    bannerTitle.textContent = "还没检测到登录态";
+    bannerText.innerHTML = isNewApi
+      ? `在电脑版微信进入「南昌大学图书馆 → 服务 → 座位预约」，完成新版统一认证登录后，点右上角 <b>更新登录</b>，程序会自动读取并保存登录态。`
+      : `在微信里打开图书馆座位预约页面，用 Fiddler 抓取 <code>${esc(apiHost)}</code> 的 Cookie，写入程序目录下的 <code>cookie.txt</code>。`;
   } else if (expired) {
     banner.classList.remove("hidden");
-    bannerTitle.textContent = "Cookie 已过期，请重新抓包";
-    bannerText.textContent = "请重新在微信中打开图书馆座位预约页面，把新的整段 Cookie 覆盖写入 cookie.txt，再检查登录。";
+    bannerTitle.textContent = isNewApi ? "登录态已过期，请更新登录" : "Cookie 已过期，请重新抓包";
+    bannerText.textContent = isNewApi
+      ? "点右上角「更新登录」，程序会重新走微信内的官方统一认证并保存新的登录态。"
+      : "请重新在微信中打开图书馆座位预约页面，把新的整段 Cookie 覆盖写入 cookie.txt，再检查登录。";
   } else if (!S.cookieKnown) {
     banner.classList.remove("hidden");
-    bannerTitle.textContent = "已找到 Cookie，但未能推断到期时间";
-    bannerText.textContent = "仍可启动，程序会实时校验登录；定时抢座前建议在「设置」填写 Cookie 到期时刻，或使用带到期列的 Netscape cookie 文件。";
+    bannerTitle.textContent = "已找到登录态，但未能读取到期时间";
+    bannerText.textContent = "仍可启动，程序会实时校验登录；如反复失败，请点「更新登录」重新保存。";
   } else {
     banner.classList.add("hidden");
   }
@@ -225,19 +231,20 @@ function applyState(st) {
           hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
         })}（来源：${st.cookie_expiry_source || "推断"}）${expired ? "（已过期）" : ""}`
       : "；到期时间未知，可在设置里填写";
-    $("#cookieInfo").textContent = `已找到 cookie.txt（更新于 ${st.cookie_mtime}${expTxt}）`;
+    const authName = st.auth_kind === "token" ? "新版登录态" : "cookie.txt";
+    $("#cookieInfo").textContent = `已找到${authName}（更新于 ${st.cookie_mtime}${expTxt}）`;
     $("#loginPill").title = S.cookieKnown && S.cookieExp
-      ? `Cookie 有效期至 ${new Date(S.cookieExp * 1000).toLocaleString("zh-CN", { hour12: false })}${expired ? "（已过期）" : ""}`
+      ? `登录有效期至 ${new Date(S.cookieExp * 1000).toLocaleString("zh-CN", { hour12: false })}${expired ? "（已过期）" : ""}`
       : "点击检查登录";
   } else {
-    $("#cookieInfo").textContent = "未找到 cookie.txt";
+    $("#cookieInfo").textContent = st.auth_kind === "token" ? "未找到新版登录态" : "未找到 cookie.txt";
   }
 
   // 场馆（服务端缓存）
   if (Array.isArray(st.libs) && st.libs.length) {
     const libMode = st.libs[0].mode || "today";
     if (libMode === S.bookingMode) {
-      const key = S.bookingMode + "|" + st.libs.map((x) => `${x.lib_id}:${x.lib_type}:${x.lib_group_id ?? ""}`).join(",");
+      const key = S.bookingMode + "|" + st.libs.map((x) => `${x.lib_id}:${x.build_id ?? ""}:${x.seats_has ?? ""}`).join(",");
       if (key !== S.libsKey) {
         S.libsKey = key;
         S.libs = st.libs;
@@ -356,8 +363,8 @@ let loginRefreshBusy = false;
 async function refreshLogin() {
   if (loginRefreshBusy) return;
   const ok = window.confirm(
-    "将自动操作电脑版微信（短暂切到前台并点击），刷新图书馆登录并更新 Cookie。\n\n" +
-    "约需 20–40 秒。期间请不要动鼠标和键盘，并保持电脑解锁、微信已登录。\n\n" +
+    "将自动操作电脑版微信（短暂切到前台并点击），走官方入口刷新图书馆登录态。\n\n" +
+    "约需 30–75 秒。期间请不要动鼠标和键盘，并保持电脑解锁、微信已登录。\n\n" +
     "现在开始？"
   );
   if (!ok) return;
@@ -372,7 +379,7 @@ async function refreshLogin() {
     const r = await api("/api/refresh_login", {});
     toast(r.message || "登录已更新", "ok");
     await checkLogin(true);
-    // Cookie 有效后，座位图/场馆可能才刚能读取；重新拉一次让界面立即可用。
+  // 登录有效后，座位图/场馆可能才刚能读取；重新拉一次让界面立即可用。
     try { await refreshLibs(); } catch (e) { /* 由已有提示展示 */ }
   } catch (e) {
     toast("更新登录失败：" + e.message, "error");
@@ -409,7 +416,7 @@ async function checkLogin(silent) {
 async function refreshLibs() {
   const r = await api("/api/libs", { mode: S.bookingMode });
   S.libs = r.libs || [];
-  S.libsKey = S.bookingMode + "|" + S.libs.map((x) => `${x.lib_id}:${x.lib_type}:${x.lib_group_id ?? ""}`).join(",");
+  S.libsKey = S.bookingMode + "|" + S.libs.map((x) => `${x.lib_id}:${x.build_id ?? ""}:${x.seats_has ?? ""}`).join(",");
   renderLibs();
   if (S.libs.length) {
     toast(`已加载 ${S.libs.length} 个场馆`, "ok");
@@ -430,10 +437,10 @@ function renderLibs() {
   S.selectedLibId = found ? Number(want) : Number(S.libs[0].lib_id);
   sel.innerHTML = S.libs.map((x) => {
     const sub = x.seats_total ? ` · 余${x.seats_has ?? "-"}/${x.seats_total}` : "";
-    const floor = x.lib_floor && !String(x.lib_name || "").includes(x.lib_floor)
-      ? `(${x.lib_floor})` : "";
+    const floor = x.lib_floor !== null && x.lib_floor !== undefined && x.lib_floor !== "" && !String(x.lib_name || "").includes(x.lib_floor)
+      ? `(${x.lib_floor}F)` : "";
     const closed = x.is_open === false ? " [关闭]" : "";
-    const group = x.group_name ? `[${x.group_name}] ` : "";
+    const group = x.campus_name ? `[${x.campus_name}] ` : x.group_name ? `[${x.group_name}] ` : "";
     return `<option value="${esc(x.lib_id)}">${esc(group)}${esc(x.lib_name)}${esc(floor)}${esc(closed)}${esc(sub)}</option>`;
   }).join("");
   sel.value = String(S.selectedLibId);
@@ -452,7 +459,7 @@ async function fetchLayout() {
   try {
     const r = await api("/api/layout", {
       lib_id: lib.lib_id, lib_type: lib.lib_type, seat_preferences: S.prefs,
-      mode: S.bookingMode,
+      mode: S.bookingMode, build_id: lib.build_id || 0,
     });
     if (my !== layoutReq) return;
     const parts = [
@@ -475,10 +482,23 @@ async function loadRules() {
   if (!lib) return toast("请先选择场馆", "warn");
   const box = $("#ruleSummary");
   box.classList.remove("hidden");
-  box.textContent = "正在读取 libRule…";
+  box.textContent = "正在读取接口说明…";
   try {
     const r = await api("/api/rules", { lib_id: lib.lib_id });
     const x = r.rule || {};
+    if (x.note) {
+      const rows = [
+        ["所属馆舍", x.campus_name || "—", ""],
+        ["开放时间", x.open_time_str || "—", x.close_time_str || ""],
+        ["次日预约", x.advance_booking || "—", ""],
+        ["座位状态", x.seat_status || "—", ""],
+        ["预约接口", x.reservation_api || "—", ""],
+      ];
+      box.innerHTML = rows.map(([k, a, b]) =>
+        `<span><b>${esc(k)}</b>：${esc(a)}${b && b !== "—" ? ` – ${esc(b)}` : ""}</span>`
+      ).join(" · ") + `<br><span class="muted">${esc(x.note)}</span>`;
+      return;
+    }
     const rows = [
       ["开放时间", x.open_time_str || x.open_time || "—", x.close_time_str || x.close_time || "—"],
       ["advance_booking", x.advance_booking ?? "—"],
@@ -525,13 +545,15 @@ async function fetchSeatMap(quiet) {
   if (!S.hasCookie) {
     S.map = null;
     box.innerHTML = "";
-    empty.textContent = "缺少 cookie.txt，先抓包写入后再看实时座位";
+    empty.textContent = "缺少登录态，请先点「更新登录」后再看实时座位";
     empty.classList.remove("hidden");
     return;
   }
   const my = ++S.mapReq;
   try {
-    const r = await api("/api/seatmap", { lib_id: lib.lib_id, lib_type: lib.lib_type, mode: S.bookingMode });
+    const r = await api("/api/seatmap", {
+      lib_id: lib.lib_id, lib_type: lib.lib_type, build_id: lib.build_id || 0, mode: S.bookingMode,
+    });
     if (my !== S.mapReq) return;
     S.map = r;
     const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -564,55 +586,90 @@ function renderSeatMap() {
     $("#mapEmpty").classList.remove("hidden");
     return;
   }
-  const xs = axisIndex(all.map((s) => Number(s.x)), 3);
-  const ys = axisIndex(all.map((s) => Number(s.y)), 3);
-  const avail = Math.max(320, $("#mapWrap").clientWidth - 22);
-  const cell = Math.max(16, Math.min(32, Math.floor(avail / xs.count)));
-  const rowStep = cell * 1.55;
-  const size = cell - 2;
-
-  box.style.width = `${xs.count * cell}px`;
-  box.style.height = `${ys.count * rowStep}px`;
-
   const frag = document.createDocumentFragment();
   const selNames = new Set(S.mapSel.map((x) => x.name));
+  // 新版 /library-seat-design 给的是像素坐标与宽高，直接按比例绘制；
+  // 旧版仍是稀疏网格坐标，沿用原来的行列压缩算法。
+  const pixelMode = all.some((s) => s.width != null && s.height != null);
+  let cell = 0, rowStep = 0, size = 0, xs = null, ys = null, scale = 1, pad = 22;
+  if (pixelMode) {
+    const maxW = Math.max(120, ...all.map((s) => Number(s.x) + Number(s.width || 40)));
+    const maxH = Math.max(120, ...all.map((s) => Number(s.y) + Number(s.height || 40)));
+    const avail = Math.max(320, $("#mapWrap").clientWidth - pad * 2 - 18);
+    scale = Math.max(0.34, Math.min(1.05, avail / maxW));
+    box.style.width = `${Math.ceil(maxW * scale + pad * 2)}px`;
+    box.style.height = `${Math.ceil(maxH * scale + pad * 2)}px`;
+    box.classList.add("pixel-map");
+  } else {
+    xs = axisIndex(all.map((s) => Number(s.x)), 3);
+    ys = axisIndex(all.map((s) => Number(s.y)), 3);
+    const avail = Math.max(320, $("#mapWrap").clientWidth - 22);
+    cell = Math.max(16, Math.min(32, Math.floor(avail / xs.count)));
+    rowStep = cell * 1.55;
+    size = cell - 2;
+    box.style.width = `${xs.count * cell}px`;
+    box.style.height = `${ys.count * rowStep}px`;
+    box.classList.remove("pixel-map");
+  }
 
   for (const s of furns) {
-    const col = xs.map.get(Number(s.x));
-    const row = ys.map.get(Number(s.y));
     const d = document.createElement("i");
     d.className = `furn ${s.state || "bar"}`;
-    const vertical = s.state === "entrance" && Number(s.x) === Number(lay.max_x ?? 1e9);
-    if (vertical) {
-      d.style.left = `${col * cell + cell * 0.3}px`;
-      d.style.top = `${row * rowStep + 1}px`;
-      d.style.width = `${Math.max(4, cell * 0.38)}px`;
-      d.style.height = `${size}px`;
+    if (pixelMode) {
+      d.style.left = `${pad + Number(s.x) * scale}px`;
+      d.style.top = `${pad + Number(s.y) * scale}px`;
+      d.style.width = `${Math.max(3, Number(s.width || 40) * scale)}px`;
+      d.style.height = `${Math.max(3, Number(s.height || 20) * scale)}px`;
+      if (Number(s.rotation)) d.style.transform = `rotate(${Number(s.rotation)}deg)`;
     } else {
-      d.style.left = `${col * cell + 1}px`;
-      d.style.top = `${row * rowStep + cell * 0.3}px`;
-      d.style.width = `${size}px`;
-      d.style.height = `${Math.max(5, cell * 0.45)}px`;
+      const col = xs.map.get(Number(s.x));
+      const row = ys.map.get(Number(s.y));
+      const vertical = s.state === "entrance" && Number(s.x) === Number(lay.max_x ?? 1e9);
+      if (vertical) {
+        d.style.left = `${col * cell + cell * 0.3}px`;
+        d.style.top = `${row * rowStep + 1}px`;
+        d.style.width = `${Math.max(4, cell * 0.38)}px`;
+        d.style.height = `${size}px`;
+      } else {
+        d.style.left = `${col * cell + 1}px`;
+        d.style.top = `${row * rowStep + cell * 0.3}px`;
+        d.style.width = `${size}px`;
+        d.style.height = `${Math.max(5, cell * 0.45)}px`;
+      }
     }
     frag.appendChild(d);
   }
 
   for (const s of seats) {
-    const col = xs.map.get(Number(s.x));
-    const row = ys.map.get(Number(s.y));
     const el = document.createElement("div");
     el.className = `seat ${s.state || "free"}`;
     if (selNames.has(s.name)) el.classList.add("selected");
-    el.style.left = `${col * cell + 1}px`;
-    el.style.top = `${row * rowStep + 1}px`;
-    el.style.width = `${size}px`;
-    el.style.height = `${size}px`;
+    let boxW, boxH, fontSize;
+    if (pixelMode) {
+      boxW = Math.max(13, Number(s.width || 40) * scale);
+      boxH = Math.max(13, Number(s.height || 40) * scale);
+      el.style.left = `${pad + Number(s.x) * scale}px`;
+      el.style.top = `${pad + Number(s.y) * scale}px`;
+      el.style.width = `${boxW}px`;
+      el.style.height = `${boxH}px`;
+      if (Number(s.rotation)) el.style.transform = `rotate(${Number(s.rotation)}deg)`;
+      fontSize = Math.max(7, Math.min(12, Math.floor(Math.min(boxW, boxH) * 0.44)));
+    } else {
+      const col = xs.map.get(Number(s.x));
+      const row = ys.map.get(Number(s.y));
+      boxW = boxH = size;
+      el.style.left = `${col * cell + 1}px`;
+      el.style.top = `${row * rowStep + 1}px`;
+      el.style.width = `${size}px`;
+      el.style.height = `${size}px`;
+      fontSize = Math.max(7, Math.min(12, Math.floor(size * 0.46)));
+    }
     el.dataset.name = s.name;
     el.dataset.key = s.key || "";
     const num = document.createElement("span");
     num.className = "num";
     num.textContent = s.name;
-    num.style.fontSize = `${Math.max(7, Math.min(12, Math.floor(size * 0.46)))}px`;
+    num.style.fontSize = `${fontSize}px`;
     el.appendChild(num);
     const order = S.mapSel.findIndex((x) => x.name === s.name);
     if (order >= 0) {
@@ -840,6 +897,7 @@ function saveConfig() {
         max_attempts: numInput("#attemptsInput", 10),
         lib_id: S.selectedLibId || 0,
         lib_type: lib ? lib.lib_type : Number(S.cfg?.lib_type || 0),
+        build_id: lib ? (lib.build_id || 0) : Number(S.cfg?.build_id || 0),
       };
       if (isTomorrow) {
         payload.tomorrow_trigger_time = $("#timeInput").value || "17:00:00";
@@ -858,7 +916,7 @@ async function start(now) {
   const lib = currentLib();
   if (!lib) return toast("请先选择场馆，必要时点「刷新场馆」", "warn");
   if (!S.prefs.length) return toast("请至少添加一个座位偏好", "warn");
-  if (!S.hasCookie) return toast("缺少 cookie.txt，请先抓包写入", "error");
+  if (!S.hasCookie) return toast("缺少登录态，请先点「更新登录」", "error");
   const dryRun = !!$("#dryRunToggle").checked;
   const isTomorrow = S.bookingMode === "tomorrow";
   const payload = {
@@ -868,6 +926,7 @@ async function start(now) {
     dry_run: dryRun,
     lib_id: lib.lib_id,
     lib_type: lib.lib_type,
+    build_id: lib.build_id || 0,
     advance_ms: numInput("#advanceInput", isTomorrow ? 0 : 120),
     max_attempts: numInput("#attemptsInput", 10),
     prefetch_seconds: Number(S.cfg?.prefetch_seconds ?? 90),
@@ -978,7 +1037,7 @@ async function saveSettings() {
     let expiresValue = "";
     if (localExp) {
       const ts = new Date(localExp).getTime();
-      if (!Number.isFinite(ts)) return toast("Cookie 到期时刻格式无效", "error");
+      if (!Number.isFinite(ts)) return toast("到期时刻格式无效", "error");
       expiresValue = String(Math.floor(ts / 1000));
     }
     const r = await api("/api/config", {

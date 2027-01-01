@@ -1,24 +1,21 @@
 {
   "api": {
-    "provider": "ncu",
-    "base_url": "https://seat-lib.ncu.edu.cn",
-    "graphql_path": "/index.php/graphql/",
-    "login_path": "/index.php/index/boot.html",
-    "web_path": "/web/",
-    "transport": "form",
+    "provider": "ncu_zxsyy",
+    "base_url": "https://zxsyy.ncu.edu.cn",
+    "api_url": "https://zxsyy.ncu.edu.cn:9443",
+    "login_path": "/#/pages/login/library-login",
+    "web_path": "/",
+    "transport": "rest",
     "use_system_proxy": false,
     "verify_tls": true
   },
+  "build_id": 0,
   "lib_id": 0,
   "lib_type": 0,
-  "lib_group_id": null,
-  "group_keywords": [],
-  "venue_keywords": [],
   "booking_mode": "tomorrow",
   "trigger_time": "07:45:00",
   "tomorrow_trigger_time": "17:00:00",
   "tomorrow_advance_ms": 0,
-  "prereserve_queue_timeout_seconds": 300,
   "advance_ms": 120,
   "prefetch_seconds": 90,
   "max_attempts": 10,
@@ -26,14 +23,13 @@
   "seat_preferences": [
     {"mode": "any"}
   ],
+  "planned_end_time": "",
   "pushplus_token": "",
   "wecom_webhook": "",
   "wechat_exe": "",
   "login_refresh_failure_popup": true,
-  "cookie_file": "cookie.txt",
-  "cookie_expires_at": "",
+  "session_file": "zxsyy_session.json",
   "cookie_expiry_margin_seconds": 300,
-  "require_known_cookie_expiry": false,
   "dry_run_fail_first": 1,
   "request_timeout_seconds": 20
 }

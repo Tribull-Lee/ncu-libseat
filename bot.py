@@ -22,7 +22,7 @@ import re
 import sys
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cookie_utils
 import providers
+import session_utils
 
 HERE = Path(__file__).resolve().parent
 
@@ -53,15 +54,17 @@ UA = (
 
 DEFAULT_CONFIG = {
     "api": {
-        "provider": "ncu",
-        "base_url": "https://seat-lib.ncu.edu.cn",
-        "graphql_path": "/index.php/graphql/",
-        "login_path": "/index.php/index/boot.html",
-        "web_path": "/web/",
-        "transport": "form",
+        "provider": "ncu_zxsyy",
+        "base_url": "https://zxsyy.ncu.edu.cn",
+        "api_url": "https://zxsyy.ncu.edu.cn:9443",
+        "login_path": "/#/pages/login/library-login",
+        "web_path": "/",
+        "transport": "rest",
         "use_system_proxy": False,
         "verify_tls": True,
     },
+    # 新版：build_id = 校区馆舍，lib_id = 具体阅览空间（页面仍统称「场馆」）。
+    "build_id": 0,
     "lib_id": 0,
     "lib_type": 0,
     "lib_group_id": None,
@@ -87,12 +90,16 @@ DEFAULT_CONFIG = {
     "wechat_exe": "",
     # Show a local Windows alert when the scheduled login refresh fails.
     "login_refresh_failure_popup": True,
+    # 新版登录态（token + expirationTime）保存位置；旧协议仍使用 cookie_file。
+    "session_file": "zxsyy_session.json",
     "cookie_file": "cookie.txt",
     "cookie_expires_at": "",
     "cookie_expiry_margin_seconds": 300,
     "require_known_cookie_expiry": False,
     "dry_run_fail_first": 1,
     "request_timeout_seconds": 20,
+    # 新版可选「计划离座时间」HH:MM；留空表示按官方默认规则。
+    "planned_end_time": "",
 }
 
 
@@ -167,6 +174,45 @@ def load_cookie(base_dir: Path, cfg: dict) -> tuple[Path, str, cookie_utils.Cook
     return path, text, bundle
 
 
+def is_token_provider(cfg_or_provider) -> bool:
+    """True for the 2027 掌上南大 REST profile (token header, not Cookie)."""
+    if isinstance(cfg_or_provider, providers.Provider):
+        provider = cfg_or_provider
+    else:
+        provider = providers.build_provider(cfg_or_provider or {})
+    return provider.auth_mode == "token"
+
+
+def resolve_auth_path(base_dir: Path, cfg: dict) -> Path:
+    if is_token_provider(cfg):
+        return session_utils.resolve_session_path(base_dir, cfg)
+    return resolve_cookie_path(base_dir, cfg)
+
+
+def load_auth(base_dir: Path, cfg: dict):
+    """Load Cookie (legacy) or JSON token session (new), based on api.provider."""
+    if is_token_provider(cfg):
+        path = session_utils.resolve_session_path(base_dir, cfg)
+        text, record = session_utils.read_session(path)
+        return path, text, record
+    return load_cookie(base_dir, cfg)
+
+
+def check_auth_window(auth, cfg: dict, target_ts: float | None = None, *,
+                      provider: providers.Provider | None = None,
+                      now: float | None = None) -> tuple[bool, str, dict]:
+    """Unified expiry gate used by CLI, HTTP API and scheduled scripts."""
+    provider = provider or providers.build_provider(cfg)
+    if provider.auth_mode == "token":
+        record = auth if isinstance(auth, dict) else session_utils.parse_session_text(str(auth))
+        return session_utils.check_session_window(record, cfg, target_ts, now=now)
+    return cookie_utils.check_cookie_window(auth, cfg, target_ts)
+
+
+def auth_label(provider: providers.Provider | None = None) -> str:
+    return "登录态" if providers.is_new_ncu(provider) else "Cookie"
+
+
 def setup_logging():
     log = logging.getLogger("libseat")
     if not log.handlers:
@@ -202,7 +248,6 @@ class Client:
                  use_system_proxy: bool = False):
         self.provider = provider
         self.timeout = float(timeout)
-        self.bundle = cookie_utils.parse_cookie_text(cookie_text)
         self.session = requests.Session()
         self.session.trust_env = bool(use_system_proxy)
         self.session.verify = bool(verify_tls)
@@ -214,23 +259,75 @@ class Client:
             "Referer": provider.web_referer,
         })
         self.session.headers.update(provider.extra_headers)
-        for rec in self.bundle.records:
-            self.session.cookies.set(
-                rec.name, rec.value, path=rec.path or "/",
-                **({"domain": rec.domain} if rec.domain else {}),
-            )
+        self.build_id = 0
+        self.res_date = None
+        self.planned_end_time = ""
+        self._space_cache: list[dict] = []
+        if provider.auth_mode == "token":
+            self.bundle = None
+            self.token_data = session_utils.parse_session_text(cookie_text)
+            self.session.headers["token"] = self.token_data["token"]
+        else:
+            self.token_data = None
+            self.bundle = cookie_utils.parse_cookie_text(cookie_text)
+            for rec in self.bundle.records:
+                self.session.cookies.set(
+                    rec.name, rec.value, path=rec.path or "/",
+                    **({"domain": rec.domain} if rec.domain else {}),
+                )
         self.offset = 0.0
         self.last_response = None
 
     @classmethod
     def from_config(cls, cfg: dict, cookie_text: str) -> "Client":
         api = cfg.get("api") or {}
-        return cls(
+        client = cls(
             providers.build_provider(cfg), cookie_text,
             timeout=float(cfg.get("request_timeout_seconds", 20)),
             verify_tls=bool(api.get("verify_tls", True)),
             use_system_proxy=bool(api.get("use_system_proxy", False)),
         )
+        client.build_id = _to_int(cfg.get("build_id"))
+        client.res_date = cfg.get("_res_date") or cfg.get("res_date") or None
+        client.planned_end_time = str(cfg.get("planned_end_time") or "").strip()
+        return client
+
+    def rest(self, path: str, params: dict | None = None, *, method: str = "GET") -> dict:
+        """Call the 2027 zxsyy REST API.  Responses always carry ``_rest``.
+
+        Query parameters are URL-encoded by requests.  A transport failure or a
+        non-JSON body is marked ``network`` so a write is never auto-replayed.
+        """
+        if self.provider.auth_mode != "token":
+            return {"_rest": True, "code": "-1", "msg": "当前 profile 不是新版 REST 接口",
+                    "network": False}
+        url = self.provider.api_url.rstrip("/") + "/" + str(path).lstrip("/")
+        clean = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
+        try:
+            r = self.session.request(method, url, params=clean, timeout=self.timeout)
+            self.last_response = r
+        except requests.RequestException as exc:
+            return {"_rest": True, "code": "-1", "msg": f"网络错误：{exc}",
+                    "network": True}
+        try:
+            data = r.json()
+        except ValueError:
+            text = (r.text or "").replace("\n", " ")[:160]
+            return {"_rest": True, "code": str(r.status_code) if r.status_code >= 400 else "-1",
+                    "msg": f"HTTP {r.status_code} 非 JSON 响应：{text}",
+                    "network": True, "http_status": r.status_code}
+        if not isinstance(data, dict):
+            return {"_rest": True, "code": "-1", "msg": "服务器返回的 JSON 不是对象",
+                    "network": True, "http_status": r.status_code}
+        out = dict(data)
+        out["_rest"] = True
+        out["http_status"] = r.status_code
+        if r.status_code in (401, 403):
+            out["auth"] = True
+            if str(out.get("code") or "") in ("", "200"):
+                out["code"] = str(r.status_code)
+            out.setdefault("msg", "登录已失效，请重新更新登录")
+        return out
 
     def gql(self, name: str, query: str, variables: dict | None = None) -> dict:
         payload = {"operationName": name, "query": query, "variables": variables or {}}
@@ -305,9 +402,60 @@ class Client:
         return self.offset
 
     def me(self) -> dict:
+        if self.provider.auth_mode == "token":
+            raw = self.rest("/user/me")
+            if str(raw.get("code")) == "200":
+                return {"code": 0, "msg": "", "data": {"userAuth": {"currentUser": {
+                    "user_id": "zxsyy", "user_nick": "微信用户", "user_student_name": "微信用户",
+                }}}, "_raw": raw}
+            return {"errors": [{"code": 40001 if is_auth_error(raw) else err_code(raw),
+                                "msg": err_msg(raw) or "登录校验失败"}],
+                    "_raw": raw, "network": bool(raw.get("network"))}
         return self.op("me")
 
     def libs(self) -> tuple[list[dict], dict]:
+        if self.provider.auth_mode == "token":
+            params = {}
+            if self.res_date:
+                params["resDate"] = self.res_date
+            raw = self.rest("/library-space/getVirtualTable", params=params)
+            if str(raw.get("code")) != "200":
+                return [], raw
+            data = raw.get("data")
+            blocks = data if isinstance(data, list) else []
+            out = []
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                build_id = _to_int(block.get("buildId"))
+                for space in block.get("spaces") or []:
+                    if not isinstance(space, dict) or space.get("id") is None:
+                        continue
+                    seats_total = _to_int(space.get("seats"))
+                    occupied = _to_int(space.get("occupiedCount"))
+                    bid = _to_int(space.get("buildId"), build_id) or build_id
+                    out.append({
+                        "lib_id": _to_int(space.get("id")),
+                        "lib_name": str(space.get("name") or ""),
+                        "lib_floor": space.get("floor"),
+                        "lib_type": 0,
+                        "lib_group_id": None,
+                        "group_name": "",
+                        "build_id": bid,
+                        "campus_name": str(space.get("campusBuildName") or block.get("campusBuildName") or ""),
+                        "is_open": _to_int(space.get("openStatus"), 0) == 1,
+                        "open_status": _to_int(space.get("openStatus"), 0),
+                        "seats_has": max(0, seats_total - occupied),
+                        "seats_total": seats_total,
+                        "seats_used": occupied,
+                        "seats_booking": None,
+                        "open_time_str": space.get("openTime"),
+                        "close_time_str": space.get("closeTime"),
+                        "advance_booking": None,
+                        "priority": space.get("priority"),
+                    })
+            self._space_cache = out
+            return out, raw
         resp = self.op("libs")
         libs, access_error, record_user = providers.extract_libs(resp)
         self._last_record_user = record_user
@@ -317,6 +465,8 @@ class Client:
         return libs, resp
 
     def layout(self, lib_id: int, lib_type: int) -> tuple[dict | None, dict]:
+        if self.provider.auth_mode == "token":
+            return self._rest_layout(int(lib_id))
         resp = self.op("layout", {"libId": int(lib_id), "libType": int(lib_type)})
         lay, _err = providers.extract_layout(resp)
         if lay is not None:
@@ -324,6 +474,22 @@ class Client:
         return lay, resp
 
     def rule(self, lib_id: int) -> tuple[dict | None, dict]:
+        if self.provider.auth_mode == "token":
+            libs, raw = self.libs()
+            if not libs:
+                return None, raw
+            space = next((x for x in libs if _to_int(x.get("lib_id")) == _to_int(lib_id)), None)
+            if space is None:
+                return None, {"_rest": True, "code": "404", "msg": "未找到该场馆/空间"}
+            return {
+                "campus_name": space.get("campus_name") or "",
+                "open_time_str": space.get("open_time_str"),
+                "close_time_str": space.get("close_time_str"),
+                "advance_booking": "次日预约：每日 17:00–23:59（客户端入口）",
+                "seat_status": "0 可选；1 已占用；2 暂离；3 已预约",
+                "reservation_api": "/library-reservation/yuyue",
+                "note": "新版没有公开的 libRule 接口；放号时刻以官方页面与服务端校验为准。",
+            }, {"_rest": True, "code": "200", "data": space}
         resp = self.op("rule", {"libId": int(lib_id)})
         if resp.get("errors"):
             return None, resp
@@ -335,12 +501,29 @@ class Client:
 
     def reserve(self, lib_id: int, seat_key: str) -> dict:
         """Send exactly one mutation. Callers must not replay on timeout."""
+        if self.provider.auth_mode == "token":
+            build_id = _to_int(self.build_id)
+            if not build_id:
+                space = self._find_space(int(lib_id))
+                build_id = _to_int((space or {}).get("build_id"))
+            if not build_id:
+                return {"_rest": True, "code": "400", "msg": "缺少 build_id，请刷新场馆后重试"}
+            params = {
+                "buildId": build_id, "spaceId": int(lib_id), "seat": str(seat_key),
+            }
+            if self.res_date:
+                params["resDate"] = self.res_date
+            if self.planned_end_time:
+                params["plannedEndTime"] = self.planned_end_time
+            return self.rest("/library-reservation/yuyue", params=params)
         return self.op("reserve", {
             "libId": int(lib_id), "seatKey": str(seat_key),
             "captchaCode": "", "captcha": "",
         })
 
     def my_reserve(self) -> dict:
+        if self.provider.auth_mode == "token":
+            return self.rest("/library-reservation/myRes", {"pageNum": 1, "pageSize": 20})
         return self.op("my_reserve")
 
     def cancel_current(self) -> dict:
@@ -351,6 +534,15 @@ class Client:
         read-only ``reserve`` query.
         """
         current = self.my_reserve()
+        if self.provider.auth_mode == "token":
+            if str(current.get("code")) != "200":
+                return current
+            records = ((current.get("data") or {}).get("records") or [])
+            active = next((x for x in records if isinstance(x, dict) and x.get("id") is not None
+                           and not x.get("clockoutTime")), None)
+            if active is None:
+                return {"_rest": True, "code": "404", "msg": "当前没有可取消的预约"}
+            return self.rest(f"/library-reservation/cancel/{active['id']}")
         if err_code(current):
             return current
         try:
@@ -360,6 +552,98 @@ class Client:
         if not token:
             return {"errors": [{"msg": "当前没有可取消的预约（getSToken 为空）", "code": 404}]}
         return self.op("cancel", {"sToken": str(token)})
+
+    # ------------------------- 2027 掌上南大 REST seat map -------------------------
+
+    def _find_space(self, lib_id: int) -> dict | None:
+        target = _to_int(lib_id)
+        found = next((x for x in self._space_cache if _to_int(x.get("lib_id")) == target), None)
+        if found is not None:
+            return found
+        libs, _raw = self.libs()
+        return next((x for x in libs if _to_int(x.get("lib_id")) == target), None)
+
+    def _rest_layout(self, lib_id: int) -> tuple[dict | None, dict]:
+        design_resp = self.rest(f"/library-seat-design/{lib_id}")
+        if str(design_resp.get("code")) != "200":
+            return None, design_resp
+        data = design_resp.get("data")
+        raw_design = data.get("designData") if isinstance(data, dict) else None
+        try:
+            items = json.loads(raw_design) if isinstance(raw_design, str) else raw_design
+        except (TypeError, ValueError) as exc:
+            return None, {"_rest": True, "code": "500",
+                          "msg": f"座位设计数据无法解析：{exc}", "data": data}
+        if not isinstance(items, list):
+            return None, {"_rest": True, "code": "500", "msg": "座位设计数据为空或格式异常",
+                          "data": data}
+
+        params = {"spaceId": lib_id}
+        if self.res_date:
+            params["resDate"] = self.res_date
+        status_resp = self.rest("/library-space/getSpaceSeats", params=params)
+        if str(status_resp.get("code")) != "200":
+            return None, status_resp
+        status_raw = status_resp.get("data")
+        status_map = status_raw if isinstance(status_raw, dict) else {}
+
+        default_sizes = {
+            "seat": (40, 40), "desk": (80, 40), "door": (60, 30),
+            "platform": (100, 30), "window": (60, 30), "row-number": (40, 40),
+        }
+        seats: list[dict] = []
+        max_x = max_y = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            typ = str(item.get("type") or "")
+            try:
+                x, y = float(item.get("x") or 0), float(item.get("y") or 0)
+            except (TypeError, ValueError):
+                continue
+            default_w, default_h = default_sizes.get(typ, (40, 40))
+            try:
+                width = float(item.get("width") or default_w)
+                height = float(item.get("height") or default_h)
+            except (TypeError, ValueError):
+                width, height = float(default_w), float(default_h)
+            max_x = max(max_x, x + width)
+            max_y = max(max_y, y + height)
+            if typ == "seat":
+                number = str(item.get("seatNumber") if item.get("seatNumber") is not None
+                             else item.get("name") or "").strip()
+                if not number:
+                    continue
+                entry = status_map.get(number)
+                if isinstance(entry, dict):
+                    state = _to_int(entry.get("status"), 0)
+                else:
+                    state = _to_int(entry, 0)
+                seats.append({
+                    "key": number, "name": number, "x": x, "y": y,
+                    "width": width, "height": height,
+                    "rotation": item.get("rotation") or 0, "type": "seat",
+                    "seat_status": state, "status": bool(state),
+                })
+            else:
+                seats.append({
+                    "key": None, "name": "", "x": x, "y": y,
+                    "width": width, "height": height,
+                    "rotation": item.get("rotation") or 0, "type": typ,
+                    "seat_status": None, "status": False,
+                })
+        real = [s for s in seats if providers.is_real_seat(s)]
+        if not real:
+            return None, {"_rest": True, "code": "500", "msg": "座位设计里没有可用座位"}
+        layout = {
+            "seats": seats,
+            "seats_total": len(real),
+            "seats_used": sum(1 for s in real if _to_int(s.get("seat_status")) != 0),
+            "seats_booking": 0,
+            "max_x": max_x, "max_y": max_y,
+            "res_date": self.res_date or "",
+        }
+        return layout, status_resp
 
     # ------------------------- official 明日预约 (next-day prereserve) -------------------------
 
@@ -536,7 +820,9 @@ def err_msg(resp: dict) -> str:
 
 
 def is_auth_error(resp: dict) -> bool:
-    return err_code(resp) == 40001
+    if not isinstance(resp, dict):
+        return False
+    return bool(resp.get("auth")) or err_code(resp) in (40001, 401, 403)
 
 
 _SENSITIVE_KEYS = {
@@ -567,6 +853,20 @@ def short_json(value, limit: int = 420) -> str:
 
 def classify_reserve(resp: dict, field_name: str) -> tuple[str, int, str]:
     """Return (kind, code, message); kind in success/captcha/cookie/network/rejected."""
+    if isinstance(resp, dict) and resp.get("_rest"):
+        code = err_code(resp)
+        msg = err_msg(resp)
+        if is_auth_error(resp):
+            return "cookie", code, msg or "登录态已失效，请更新登录"
+        if resp.get("network") or code == -1:
+            return "network", code, msg or "网络错误"
+        if code == 200:
+            data = resp.get("data")
+            text = str(data) if isinstance(data, str) and data.strip() else (msg or "预约成功")
+            return "success", code, text
+        if "验证码" in msg or "captcha" in msg.lower():
+            return "captcha", code, msg or "触发验证码"
+        return "rejected", code, msg or "请求失败"
     code = err_code(resp)
     msg = err_msg(resp)
     if code == 1000:
@@ -589,6 +889,21 @@ def classify_reserve(resp: dict, field_name: str) -> tuple[str, int, str]:
 
 
 def my_reserve_summary(resp: dict) -> dict:
+    if isinstance(resp, dict) and resp.get("_rest"):
+        records = ((resp.get("data") or {}).get("records") if isinstance(resp.get("data"), dict) else None) or []
+        active = next((x for x in records if isinstance(x, dict) and not x.get("clockoutTime")), None)
+        if active is None:
+            return {"status": None, "seat_name": None, "lib_name": None, "date": None,
+                    "exp_date_str": None, "id": None, "empty": True}
+        return {
+            "id": active.get("id"), "status": active.get("status"),
+            "seat_name": active.get("seat") or active.get("seatName"),
+            "lib_name": active.get("spaceName") or active.get("space_name"),
+            "lib_id": active.get("spaceId") or active.get("space_id"),
+            "date": active.get("resDate") or active.get("res_date"),
+            "exp_date_str": active.get("clockoutTime") or active.get("plannedEndTime"),
+            "clockin": active.get("clockinTime"),
+        }
     try:
         reserve = resp["data"]["userAuth"]["reserve"]["reserve"] or {}
     except (KeyError, TypeError):
@@ -810,7 +1125,7 @@ def do_grab(cfg: dict, c: Client, cands: list[dict], reason: str, stop=None,
                 "simulated": True, "code": 0, "msg": "演练：未提交真实预约",
                 "seat": name, "lib_id": lib_id,
             }
-            log.info("[演练] 尝试 %d/%d %s(%s) -> 模拟成功（未发送 reservation mutation）",
+            log.info("[演练] 尝试 %d/%d %s(%s) -> 模拟成功（未发送预约请求）",
                      idx, min(max_n, len(cands)), name, key)
             _report(on_result, True, seat=str(name), reason="ok",
                     message=f"演练完成：未提交真实预约；按顺序模拟到「{name}」成功",
@@ -841,9 +1156,9 @@ def do_grab(cfg: dict, c: Client, cands: list[dict], reason: str, stop=None,
                     message="触发验证码：已停止，不识别、不绕过，请到官方页面手动处理")
             return 3
         if kind == "cookie":
-            notify(cfg, "Cookie 已过期",
-                   f"请重新抓取 {c.provider.base_url} 的 Cookie 并更新 cookie.txt")
-            _report(on_result, False, reason="cookie", message="Cookie 已失效，请重新抓取")
+            label = auth_label(c.provider)
+            notify(cfg, f"{label}已过期", f"请点击「更新登录」重新授权 {c.provider.base_url}")
+            _report(on_result, False, reason="cookie", message=f"{label}已失效，请更新登录")
             return 2
         if kind == "network":
             # A timeout/reset/non-JSON response after sending a POST is an
@@ -877,6 +1192,11 @@ def do_prereserve(cfg: dict, c: Client, lib_id: int, cands: list[dict], reason: 
     enters the official WebSocket queue before the SAME candidate is retried.
     It never auto-replays an indeterminate network write.
     """
+    # 2027 新版用同一个 GET /library-reservation/yuyue，仅多传 resDate；
+    # 没有 prereserve.save、没有 40006，也没有 WebSocket 排队。
+    if providers.is_new_ncu(c.provider):
+        return do_grab(cfg, c, cands, reason, stop=stop, on_result=on_result,
+                       dry_run=dry_run, sleep_fn=sleep_fn)
     max_n = max(1, int(cfg.get("max_attempts", 10)))
     fail_first = max(0, int(cfg.get("dry_run_fail_first", 1)))
     log.info("%s开始明日预约：%s，lib_id=%s，候选 %d 个，本次最多尝试 %d",
@@ -977,6 +1297,18 @@ def do_prereserve(cfg: dict, c: Client, lib_id: int, cands: list[dict], reason: 
 def _print_libs(cfg: dict, libs: list[dict], provider: providers.Provider) -> None:
     kw = [str(x).lower() for x in cfg.get("venue_keywords") or []]
     gkw = [str(x).lower() for x in cfg.get("group_keywords") or []]
+    if providers.is_new_ncu(provider):
+        print("\n场馆/阅览空间列表（新版：build_id 馆舍 / lib_id 空间）：")
+        for lib in libs:
+            has_total = lib.get("seats_total")
+            print(
+                f"  lib_id={lib.get('lib_id'):<6} build_id={lib.get('build_id'):<4} "
+                f"{'开放' if lib.get('is_open') else '关闭'} "
+                f"余{lib.get('seats_has', '-')}/{has_total if has_total is not None else '-'} "
+                f"{lib.get('campus_name') or '-'} · {lib.get('lib_floor', '-')}F  "
+                f"{lib.get('lib_name')}"
+            )
+        return
     print("\n场馆列表（按接口返回；[] 内为 lib_group_id / lib_type）：")
     for lib in libs:
         rt = lib.get("lib_rt") or {}
@@ -1021,7 +1353,7 @@ def cmd_check(cfg: dict, c: Client) -> int:
     me = c.me()
     cu = providers.extract_user(me)
     if err_code(me) or not cu:
-        log.error("Cookie 无效或无权限：%s (code=%s)", err_msg(me), err_code(me))
+        log.error("%s无效或无权限：%s (code=%s)", auth_label(provider), err_msg(me), err_code(me))
         return 2
     log.info("登录有效：%s / %s @ %s", cu.get("user_student_name"),
              cu.get("user_student_no"), cu.get("user_sch") or cu.get("sch", {}).get("sch_name"))
@@ -1058,8 +1390,9 @@ def cmd_check(cfg: dict, c: Client) -> int:
     for s in cands[:10]:
         st = providers.seat_state(provider, s) if providers.is_real_seat(s) else "fixture"
         print("   ", s.get("name"), s.get("key"), "state=", st)
+    saved_layout = lay if providers.is_new_ncu(provider) else raw
     (HERE / "layout.json").write_text(
-        json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(saved_layout, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(f"\n原始座位图已存 {HERE / 'layout.json'}")
     return 0
@@ -1083,9 +1416,10 @@ def run_timed(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
     me = c.me()
     cu = providers.extract_user(me)
     if err_code(me) or not cu:
+        label = auth_label(provider)
         if not dry_run:
-            notify(cfg, "Cookie 失效", f"{err_msg(me)}，请更新 cookie.txt")
-        log.error("Cookie 无效：%s", err_msg(me))
+            notify(cfg, f"{label}失效", f"{err_msg(me)}，请点击更新登录")
+        log.error("%s无效：%s", label, err_msg(me))
         return 2
     log.info("登录有效：%s", cu.get("user_student_name") or cu.get("user_nick") or "已登录")
 
@@ -1135,15 +1469,20 @@ def run_tomorrow(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
                  sleep=time.sleep) -> int:
     """Official 明日预约 scheduler: login → clock → prefetch tomorrow layout →
     wait until 17:00 → prereserve.save with preference/downgrade + 40006 queue."""
-    if "pre_layout" not in c.provider.operations:
-        log.error("当前 API profile 没有明日预约（prereserve）接口")
+    if not providers.supports_tomorrow(c.provider):
+        log.error("当前 API profile 没有明日预约接口")
         return 1
+    provider = c.provider
+    tomorrow_date = (datetime.fromtimestamp(clock()).date() + timedelta(days=1)).isoformat()
+    if providers.is_new_ncu(provider):
+        c.res_date = tomorrow_date
     me = c.me()
     cu = providers.extract_user(me)
     if err_code(me) or not cu:
+        label = auth_label(provider)
         if not dry_run:
-            notify(cfg, "Cookie 失效", f"{err_msg(me)}，请更新 cookie.txt")
-        log.error("Cookie 无效：%s", err_msg(me))
+            notify(cfg, f"{label}失效", f"{err_msg(me)}，请点击更新登录")
+        log.error("%s无效：%s", label, err_msg(me))
         return 2
     log.info("登录有效：%s", cu.get("user_student_name") or cu.get("user_nick") or "已登录")
 
@@ -1158,7 +1497,24 @@ def run_tomorrow(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
         log.error("已过明日预约触发时间 %s；可用 --now 立即尝试（官方窗口内）或修改 tomorrow_trigger_time", time_str)
         return 1
 
-    if not dry_run:
+    if not dry_run and providers.is_new_ncu(provider):
+        current = c.my_reserve()
+        if is_auth_error(current):
+            log.error("登录态已失效：%s", err_msg(current))
+            return 2
+        if str(current.get("code")) == "200":
+            records = ((current.get("data") or {}).get("records") or [])
+            existing = next((x for x in records if isinstance(x, dict)
+                             and str(x.get("resDate") or "") == tomorrow_date
+                             and not x.get("clockoutTime")), None)
+            if existing is not None:
+                log.info("次日已有预约，无需重复提交：%s", short_json(existing, 320))
+                _report(on_result, True, seat=str(existing.get("seat") or ""),
+                        reason="already", message=f"次日已有预约（{tomorrow_date}），未重复提交")
+                return 0
+        else:
+            log.warning("读取已有预约失败（继续尝试，提交后仍会复核）：%s", err_msg(current))
+    elif not dry_run:
         st_raw = c.prereserve_status()
         if err_code(st_raw) == 40001:
             log.error("Cookie 已失效：%s", err_msg(st_raw))
@@ -1174,7 +1530,7 @@ def run_tomorrow(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
                         reason="already", message="次日已有预约，未重复提交")
                 return 0
     else:
-        log.info("[演练] 不检查已有明日预约；不会发送 save")
+        log.info("[演练] 不检查已有明日预约；不会发送预约请求")
 
     if not now_mode:
         log.info("等待至 %s（提前 %ds 预取明日座位图，%s）", target_dt.strftime("%H:%M:%S"),
@@ -1183,7 +1539,12 @@ def run_tomorrow(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
 
     lib_id = _to_int(cfg.get("lib_id"))
     log.info("获取明日预约座位图（lib_id=%s）…", lib_id)
-    lay, raw = c.prereserve_layout(lib_id)
+    if providers.is_new_ncu(provider):
+        log.info("获取新版明日座位图（space_id=%s，resDate=%s）…", lib_id, tomorrow_date)
+        lay, raw = c.layout(lib_id, 0)
+    else:
+        log.info("获取明日预约座位图（lib_id=%s）…", lib_id)
+        lay, raw = c.prereserve_layout(lib_id)
     if lay is None:
         msg = "明日预约座位图获取失败：" + short_json(raw, 300)
         log.error(msg)
@@ -1191,7 +1552,7 @@ def run_tomorrow(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
             notify(cfg, "明日预约座位图失败", msg)
         return 1
     cands = build_candidates(lay.get("seats") or [], cfg.get("seat_preferences") or [], c.provider)
-    log.info("明日座位图 seats_total=%s、seats_used=%s；type=1 真实座位 %d；偏好命中 %d",
+    log.info("明日座位图 seats_total=%s、seats_used=%s；真实座位 %d；偏好命中 %d",
              lay.get("seats_total"), lay.get("seats_used"),
              sum(1 for s in lay.get("seats") or [] if providers.is_real_seat(s)), len(cands))
     if not cands:
@@ -1201,6 +1562,8 @@ def run_tomorrow(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
         wait_until(target_local - advance_ms / 1000.0, stop, clock=clock, sleep=sleep)
     log.info("明日预约触发时刻：%s（提前 %dms）",
              datetime.fromtimestamp(clock()).strftime("%H:%M:%S.%f")[:-3], advance_ms)
+    if providers.is_new_ncu(provider):
+        cfg["_res_date"] = tomorrow_date
     return do_prereserve(
         cfg, c, lib_id, cands, "立即" if now_mode else f"明日预约 {time_str}",
         stop=stop, on_result=on_result, dry_run=dry_run,
@@ -1210,17 +1573,17 @@ def run_tomorrow(cfg: dict, c: Client, *, now_mode: bool, time_str: str,
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="NCU-adapted LibSeat CLI")
-    ap.add_argument("--check", action="store_true", help="只读：Cookie、场馆、座位图/偏好")
+    ap.add_argument("--check", action="store_true", help="只读：登录态、场馆、座位图/偏好")
     ap.add_argument("--rules", action="store_true", help="只读：打印 libRule")
     ap.add_argument("--now", action="store_true", help="立即按偏好尝试")
     ap.add_argument("--dry-run", action="store_true", help="演练：绝不调用预约 mutation")
-    ap.add_argument("--tomorrow", action="store_true", help="走官方明日预约 prereserve.save（默认 17:00 触发）")
+    ap.add_argument("--tomorrow", action="store_true", help="明日预约（新版 resDate；旧版 prereserve.save）")
     ap.add_argument("--cancel", action="store_true", help="取消本人当前预约（写操作，需同时给 --yes）")
     ap.add_argument("--yes", action="store_true", help="确认执行 --cancel")
     ap.add_argument("--at", help="覆盖 trigger_time，HH:MM:SS")
     ap.add_argument("--lib-id", type=int, help="覆盖 config.lib_id（配合 --rules 或 --check）")
     ap.add_argument("--config", default=str(HERE / "config.json"), help="配置文件路径")
-    ap.add_argument("--data-dir", default=None, help="读取 cookie_file 的目录（默认配置文件目录）")
+    ap.add_argument("--data-dir", default=None, help="读取登录态文件的目录（默认配置文件目录）")
     args = ap.parse_args(argv)
 
     setup_logging()
@@ -1229,7 +1592,7 @@ def main(argv=None):
         base_dir = Path(args.data_dir).resolve() if args.data_dir else Path(args.config).resolve().parent
         if args.lib_id is not None:
             cfg["lib_id"] = args.lib_id
-        _path, _text, bundle = load_cookie(base_dir, cfg)
+        _path, _text, bundle = load_auth(base_dir, cfg)
         c = Client.from_config(cfg, _text)
     except (ConfigError, ValueError, FileNotFoundError) as exc:
         print(f"[!] {exc}", file=sys.stderr)
@@ -1248,10 +1611,11 @@ def main(argv=None):
             print("[!] --cancel 会调用 reserveCancle 释放当前本人预约；确认请同时加 --yes。", file=sys.stderr)
             return 1
         resp = c.cancel_current()
-        kind, code, msg = classify_reserve(resp, c.provider.operations["cancel"].name)
+        field = "yuyue" if providers.is_new_ncu(c.provider) else c.provider.operations["cancel"].name
+        kind, code, msg = classify_reserve(resp, field)
         if kind == "success":
             log.info("取消当前预约成功")
-            notify(cfg, "NCU LibSeat 已取消预约", "已按你的确认调用 reserveCancle，请到官方页面核对状态。")
+            notify(cfg, "NCU LibSeat 已取消预约", "已按你的确认发送取消请求，请到官方页面核对状态。")
             return 0
         log.error("取消预约失败：%s (code=%s)", msg, code)
         return 2 if kind == "cookie" else 1
@@ -1266,12 +1630,12 @@ def main(argv=None):
     if not args.now:
         # CLI preflight before waiting: same known-expiry gate as the HTTP API.
         target_dt = datetime.combine(datetime.now().date(), parse_time(time_str))
-        ok, why, _st = cookie_utils.check_cookie_window(bundle, cfg, target_dt.timestamp())
+        ok, why, _st = check_auth_window(bundle, cfg, target_dt.timestamp(), provider=c.provider)
         if not ok:
             print(f"[!] {why}", file=sys.stderr)
             return 2
     else:
-        ok, why, _st = cookie_utils.check_cookie_window(bundle, cfg)
+        ok, why, _st = check_auth_window(bundle, cfg, provider=c.provider)
         if not ok and not args.dry_run:
             print(f"[!] {why}", file=sys.stderr)
             return 2

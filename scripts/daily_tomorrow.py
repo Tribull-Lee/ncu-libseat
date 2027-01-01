@@ -1,15 +1,13 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Daily 17:00 NCU tomorrow-booking runner (official prereserve.save).
+"""Daily 17:00 NCU tomorrow-booking runner.
 
-It waits until tomorrow_trigger_time (default 17:00:00) and then:
-  login check → read tomorrow libLayout → wait → prereserve.save in preference
-  order → on code 40006 enter official WebSocket queue → retry same seat once
-  → read-only prereserve verification.
+Legacy seat-lib: prereserve.save → 40006 WebSocket queue → same-seat retry.
+2027 掌上南大: GET /library-reservation/yuyue with resDate → read-only myRes.
 
-The Cookie must still be valid for 17:00.  Run scripts/refresh_cookie_from_wechat.py
-after (re)opening the library seat page in the already logged-in PC WeChat if
-needed.  Never handles captcha by automation: code 1000 stops immediately.
+The saved login session must still be valid for 17:00.  Run
+scripts/refresh_cookie_from_wechat.py after opening the library seat page in
+the already logged-in PC WeChat if needed.  Captcha is never solved by code.
 """
 from __future__ import annotations
 
@@ -27,7 +25,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import bot  # noqa: E402
-import cookie_utils  # noqa: E402
 
 
 def _single_instance():
@@ -76,7 +73,7 @@ def main(argv=None):
         log.addHandler(fh)
     except Exception:
         pass
-    _path, text, bundle = bot.load_cookie(base, cfg)
+    _path, text, bundle = bot.load_auth(base, cfg)
     c = bot.Client.from_config(cfg, text)
     time_str = args.at or str(cfg.get("tomorrow_trigger_time") or "17:00:00")
     target_ts = datetime.combine(datetime.now().date(), bot.parse_time(time_str)).timestamp()
@@ -85,10 +82,10 @@ def main(argv=None):
         log.warning("今天 %s 已过；立即尝试一次（官方明日预约窗口 17:00–23:59，若仍开放）", time_str)
         now_mode = True
     if not now_mode and not args.dry_run:
-        ok, why, _st = cookie_utils.check_cookie_window(bundle, cfg, target_ts)
+        ok, why, _st = bot.check_auth_window(bundle, cfg, target_ts, provider=c.provider)
         if not ok:
             log.error("%s", why)
-            log.error("请先重新打开电脑版微信里的图书馆座位预约页触发 OAuth，再运行 refresh_cookie_from_wechat.py")
+            log.error("请先更新电脑版微信登录状态，再运行 refresh_cookie_from_wechat.py")
             return 2
 
     events = deque(maxlen=1)

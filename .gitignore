@@ -1,7 +1,9 @@
 # 本机数据与凭据
 cookie.txt
+zxsyy_session.json
 config.json
 history.json
+layout.json
 logs/
 startup-error.log
 

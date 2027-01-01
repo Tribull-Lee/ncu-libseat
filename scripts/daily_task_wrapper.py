@@ -1,8 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Windows Task Scheduler entry (no DSH/agent): renew the PC-WeChat login via
-Windows UI Automation, read the resulting Cookie from the WeChat webview,
-then run the waiting/17:00 booking script once.
+"""Windows Task Scheduler entry (no DSH/agent): renew/check the PC-WeChat
+zxsyy login via the official UI, then run the waiting/17:00 booking script.
 """
 from __future__ import annotations
 
@@ -69,7 +68,7 @@ def main() -> int:
         )
     except Exception:
         pass
-    logging.info("daily_task_wrapper 开始：检查/刷新微信 Cookie，随后等待 17:00")
+    logging.info("daily_task_wrapper 开始：检查/刷新微信登录态，随后等待 17:00")
     rc = 3
     for attempt in range(1, 3):
         try:
@@ -83,7 +82,7 @@ def main() -> int:
         if attempt < 2:
             time.sleep(8)
     if rc != 0:
-        logging.error("微信登录 Cookie 自动刷新失败，退出码 %s；不再启动抢座脚本。", rc)
+        logging.error("微信登录态自动刷新失败，退出码 %s；不再启动抢座脚本。", rc)
         notify_refresh_failure()
         return rc
     rc = run("daily_tomorrow.py", "--config", config)

@@ -43,6 +43,10 @@ class Provider:
     web_referer: str
     extra_headers: dict[str, str]
     operations: dict[str, Operation]
+    # 2027 掌上南大 REST profile.  Legacy GraphQL profiles leave these empty.
+    api_url: str = ""
+    site_url: str = ""
+    auth_mode: str = "cookie"
 
 
 Q_NCU_ME = dedent("""\
@@ -282,6 +286,17 @@ def _ops(mapping):
 
 
 PRESETS = {
+    "ncu_zxsyy": {
+        "label": "南昌大学（掌上南大 · 新版图书馆预约）",
+        "base_url": "https://zxsyy.ncu.edu.cn",
+        "api_url": "https://zxsyy.ncu.edu.cn:9443",
+        "login_path": "/#/pages/login/library-login",
+        "web_path": "/",
+        "transport": "rest",
+        "auth_mode": "token",
+        "extra_headers": {},
+        "operations": {},
+    },
     "ncu": {
         "label": "南昌大学（seat-lib / traceint 校内部署）",
         "base_url": "https://seat-lib.ncu.edu.cn",
@@ -355,11 +370,39 @@ def build_provider(cfg: dict) -> Provider:
     api = cfg.get("api")
     if not isinstance(api, dict):
         raise ConfigError("config.json 缺少 api 配置块；请从 config.example.json 复制")
-    key = str(api.get("provider") or "ncu").strip().lower()
+    key = str(api.get("provider") or "ncu_zxsyy").strip().lower()
     if key not in PRESETS:
         raise ConfigError(f"api.provider 仅支持：{', '.join(sorted(PRESETS))}")
     preset = PRESETS[key]
     base = _validate_base_url(api.get("base_url") or preset["base_url"])
+    if key == "ncu_zxsyy":
+        api_url = _validate_base_url(api.get("api_url") or preset["api_url"])
+        login_path = _normalise_path(api.get("login_path") or preset["login_path"], "login_path")
+        web_path = _normalise_path(api.get("web_path") or preset.get("web_path", "/"), "web_path")
+        headers = dict(preset.get("extra_headers") or {})
+        if isinstance(api.get("headers"), dict):
+            for k, v in api["headers"].items():
+                if str(k).lower() not in ("host", "content-length", "cookie", "token"):
+                    headers[str(k)] = str(v)
+        origin = f"{urlparse(base).scheme}://{urlparse(base).netloc}"
+        return Provider(
+            key=key,
+            label=preset["label"],
+            base_url=base,
+            graphql_url="",
+            login_url=_join(base, login_path),
+            queue_ws_path="",
+            transport="rest",
+            reserve_field="yuyue",
+            seat_semantics=key,
+            origin=origin,
+            web_referer=_join(base, web_path),
+            extra_headers=headers,
+            operations={},
+            api_url=api_url,
+            site_url=base,
+            auth_mode="token",
+        )
     graphql_path = _normalise_path(api.get("graphql_path") or preset["graphql_path"], "graphql_path")
     login_path = _normalise_path(api.get("login_path") or preset["login_path"], "login_path")
     web_path = _normalise_path(api.get("web_path") or preset.get("web_path", "/"), "web_path")
@@ -411,7 +454,10 @@ def is_real_seat(seat: dict) -> bool:
     """Only type=1 objects with a usable name are seats; others are fixtures."""
     if not isinstance(seat, dict):
         return False
-    return _as_int(seat.get("type")) == 1 and bool(str(seat.get("name") or "").strip())
+    raw_type = seat.get("type")
+    if isinstance(raw_type, str):
+        return raw_type == "seat" and bool(str(seat.get("name") or seat.get("seatNumber") or "").strip())
+    return _as_int(raw_type) == 1 and bool(str(seat.get("name") or "").strip())
 
 
 def seat_state(provider: Provider, seat: dict) -> str:
@@ -424,6 +470,11 @@ def seat_state(provider: Provider, seat: dict) -> str:
     The legacy traceint profile keeps LibSeat's observed mapping:
       seat_status 1=free, 2=away, 3=occupied, 4=supervise.
     """
+    if provider.seat_semantics == "ncu_zxsyy":
+        # pages-library-seat-selection.5b14a6c9.js:
+        # 0/undefined=available, 1=occupied, 2=temporarily away, 3=reserved.
+        raw = _as_int(seat.get("seat_status"), 0)
+        return {0: "free", 1: "occupied", 2: "away", 3: "reserved"}.get(raw, "occupied")
     if provider.seat_semantics == "ncu":
         if not _as_flag(seat.get("status")):
             return "free"
@@ -438,7 +489,13 @@ def is_free(provider: Provider, seat: dict) -> bool:
 
 
 def furniture_state(provider: Provider, seat: dict) -> str:
-    raw = _as_int(seat.get("type"))
+    raw_type = seat.get("type")
+    if provider.seat_semantics == "ncu_zxsyy":
+        return {
+            "seat": "free", "desk": "desk", "door": "entrance",
+            "window": "window", "platform": "bar", "row-number": "bar",
+        }.get(str(raw_type), "bar")
+    raw = _as_int(raw_type)
     if provider.seat_semantics == "ncu":
         return {
             2: "desk",
@@ -450,6 +507,15 @@ def furniture_state(provider: Provider, seat: dict) -> str:
             8: "bookshelf",
         }.get(raw, "bar")
     return {2: "desk", 7: "entrance"}.get(raw, "bar")
+
+
+def supports_tomorrow(provider: Provider) -> bool:
+    """Both the legacy NCU prereserve branch and the new REST date field do."""
+    return provider.seat_semantics == "ncu_zxsyy" or "pre_layout" in provider.operations
+
+
+def is_new_ncu(provider: Provider | None) -> bool:
+    return bool(provider is not None and provider.seat_semantics == "ncu_zxsyy")
 
 
 def extract_user(resp: dict) -> dict:

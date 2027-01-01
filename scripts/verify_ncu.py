@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""最小验证：给定有效 Cookie，读取场馆/座位图并打印可选座位。
+"""最小验证：给定有效登录态，读取场馆/座位图并打印可选座位。
 
 Usage:
   python scripts/verify_ncu.py --list
@@ -22,12 +22,13 @@ sys.path.insert(0, str(ROOT))
 
 import bot  # noqa: E402
 import providers  # noqa: E402
+import session_utils  # noqa: E402
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="南昌大学 LibSeat 只读验证脚本")
     ap.add_argument("--config", default=str(ROOT / "config.json"), help="config.json 路径")
-    ap.add_argument("--cookie", default=None, help="直接指定 Cookie 文件（默认用 config.cookie_file）")
+    ap.add_argument("--cookie", default=None, help="直接指定旧 Cookie 或新版登录态 JSON 文件")
     ap.add_argument("--lib-id", type=int, default=None, help="指定场馆 ID；覆盖关键词和 config.lib_id")
     ap.add_argument("--match", action="append", default=None,
                     help="名称/分组关键词（可多次）；未指定 lib_id 时默认看 config 关键词，否则找『前湖』")
@@ -43,11 +44,14 @@ def build_client(cfg: dict, args):
     if args.cookie:
         p = Path(args.cookie).expanduser().resolve()
         text = p.read_text(encoding="utf-8-sig")
-        bundle = bot.cookie_utils.parse_cookie_text(text)
-        if not bundle.records:
-            raise ValueError(f"{p} 没有可解析的 Cookie")
+        if bot.is_token_provider(cfg):
+            session_utils.parse_session_text(text)
+        else:
+            bundle = bot.cookie_utils.parse_cookie_text(text)
+            if not bundle.records:
+                raise ValueError(f"{p} 没有可解析的 Cookie")
     else:
-        p, text, _bundle = bot.load_cookie(Path(args.config).resolve().parent, cfg)
+        p, text, _bundle = bot.load_auth(Path(args.config).resolve().parent, cfg)
     return bot.Client.from_config(cfg, text), p
 
 
@@ -61,8 +65,8 @@ def main(argv=None):
             cfg = bot.normalise_config({})
             print(f"[!] 未找到 {cfg_path}，使用默认 NCU 配置；可先复制 config.example.json 为 config.json。")
         provider = providers.build_provider(cfg)
-        if provider.key != "ncu":
-            print(f"[!] 此脚本针对南大适配层，但当前 api.provider={provider.key!r}；请切换为 ncu。", file=sys.stderr)
+        if provider.key not in ("ncu", "ncu_zxsyy"):
+            print(f"[!] 此脚本针对南大适配层，但当前 api.provider={provider.key!r}；请切换为 ncu_zxsyy。", file=sys.stderr)
             return 1
         client, cookie_path = build_client(cfg, args)
     except Exception as exc:  # noqa: BLE001
@@ -72,12 +76,12 @@ def main(argv=None):
     me = client.me()
     cu = providers.extract_user(me)
     if bot.err_code(me) or not cu:
-        print(f"[!] Cookie 校验失败：{bot.err_msg(me) or '未返回 currentUser'}", file=sys.stderr)
-        print("    请确认抓取的是【微信内已登录】状态下的整段 Cookie，而不是只复制 Authorization。", file=sys.stderr)
+        print(f"[!] 登录校验失败：{bot.err_msg(me) or '未返回 currentUser'}", file=sys.stderr)
+        print("    请确认已在本机微信打开新版座位预约并登录，然后更新登录态。", file=sys.stderr)
         return 2
     print(f"登录有效：{cu.get('user_student_name') or cu.get('user_nick')} @ {cu.get('user_sch') or '南昌大学'}")
-    print(f"Cookie 文件：{cookie_path}")
-    print(f"接口：{provider.graphql_url}（transport={provider.transport}）")
+    print(f"登录态文件：{cookie_path}")
+    print(f"接口：{provider.api_url or provider.graphql_url}（transport={provider.transport}）")
 
     libs, raw = client.libs()
     if not libs:
@@ -116,7 +120,7 @@ def main(argv=None):
                 # "前湖" keyword (it is absent from those names).
                 auto_exclude_other_campus = True
         def matches_kw(x):
-            text = f"{x.get('group_name') or ''} {x.get('lib_name') or ''}".lower()
+            text = f"{x.get('group_name') or ''} {x.get('campus_name') or ''} {x.get('lib_name') or ''}".lower()
             group = str(x.get("group_name") or "").lower()
             if auto_exclude_other_campus:
                 return "东湖校区" not in text

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import logging
 import os
 import re
@@ -601,6 +602,8 @@ def _wait_for_seat_page(timeout: float = 25.0) -> bool:
     while time.time() < end:
         if find_any_control("明日预约") is not None or find_any_control("登录已经失败") is not None:
             return True
+        if _zxsyy_page_present() or _zxsyy_login_present():
+            return True
         if time.time() >= next_ocr:
             if _seat_page_present(allow_ocr=True):
                 return True
@@ -724,6 +727,8 @@ def navigate_to_seat_page(hwnd: int, win):
 
 
 def _seat_page_present(win=None, *, allow_ocr: bool = False) -> bool:
+    if _zxsyy_page_present() or _zxsyy_login_present():
+        return True
     if (find_any_control("明日预约") is not None or
             find_any_control("登录已经失败") is not None):
         return True
@@ -810,6 +815,144 @@ def trigger_login_and_wait(hwnd: int, win, deadline: float):
                 return True
             next_ocr = time.time() + 2.0
     return False
+
+
+# ---------------------------------------------------------------- 2027 掌上南大 session
+
+def _zxsyy_page_present() -> bool:
+    """True when OCR sees the new reservation home page (not a generic '预约')."""
+    return bool(_ocr_find_wechat_text("总座位", allow_extra=True)
+                or _ocr_find_wechat_text("当前预约", allow_extra=True))
+
+
+def _zxsyy_login_present() -> bool:
+    """CAS/unified-auth page shown when the saved zxsyy token is expired."""
+    return bool(_ocr_find_wechat_text("其他方式登录", allow_extra=True)
+                or _ocr_find_wechat_text("账号密码登录", allow_extra=True))
+
+
+def _click_zxsyy_wechat_login() -> bool:
+    """Click the green WeChat icon on the unified-auth login page.
+
+    The page offers password login plus two icons under 「其他方式登录」; the
+    first (green) icon authenticates through the already logged-in PC WeChat.
+    Locate the label by OCR and click slightly left/below it, never a password.
+    """
+    point = _ocr_find_wechat_text("其他方式登录", allow_extra=True)
+    if point is None:
+        return False
+    # Measured on the official 920x1204 WeChat page: icon center is ~44 px
+    # left and ~43 px below the center of the 「其他方式登录」 label.
+    _uia().Click(int(point[0] - 44), int(point[1] + 43), waitTime=0.5)
+    log.info("已在统一身份认证页点击微信图标（不输入账号密码）")
+    return True
+
+
+def refresh_session_from_memory(cfg, base: Path, target_ts, required: bool = True) -> bool:
+    """Validate current zxsyy token candidates and save the newest valid one."""
+    import refresh_cookie_from_wechat as rcm
+    try:
+        cands = rcm.scan_zxsyy_sessions()
+    except Exception as exc:  # noqa: BLE001
+        if required:
+            raise RefreshError(f"扫描微信登录态失败：{exc}") from exc
+        log.debug("扫描新版登录态失败：%s", exc)
+        return False
+    cands = [c for c in cands if c["exp"] > time.time() + 30]
+    if not cands:
+        if required:
+            raise RefreshError("微信页面内存里没有找到有效的 zxsyy 登录态")
+        return False
+    last = ""
+    for cand in sorted(cands, key=lambda x: x["exp"], reverse=True):
+        auth_text = json.dumps({"token": cand["token"], "expirationTime": cand["expirationTime"]},
+                               separators=(",", ":"))
+        try:
+            me = bot.Client.from_config(cfg, auth_text).me()
+            login_ok = not bot.err_code(me) and bool(providers.extract_user(me))
+        except Exception as exc:  # noqa: BLE001
+            login_ok = False
+            last = f"登录校验异常：{exc}"
+        if not login_ok:
+            last = last or f"官方接口拒绝该 token（{bot.err_msg(me)[:140]}）"
+            continue
+        path = bot.session_utils.resolve_session_path(base, cfg)
+        bot.session_utils.write_session(path, cand["token"], cand["expirationTime"])
+        record = bot.session_utils.parse_session_text(
+            json.dumps({"token": cand["token"], "expirationTime": cand["expirationTime"]}))
+        ok, why, _st = bot.check_auth_window(record, cfg, target_ts, provider=providers.build_provider(cfg))
+        exp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cand["exp"]))
+        log.info("已写入新版登录态（未显示 token）；到期=%s；覆盖目标 %s=%s%s",
+                 exp, time.strftime("%H:%M:%S", time.localtime(target_ts)), ok,
+                 "" if ok else "（" + why + "）")
+        if ok:
+            return True
+        last = why
+    if required:
+        raise RefreshError("新版登录态未通过校验或未覆盖目标窗口：" + (last or "未知原因"))
+    log.debug("暂未找到通过校验的新版登录态：%s", last)
+    return False
+
+
+def ensure_session(cfg, base: Path, args) -> int:
+    """Refresh the CAS/WeChat zxsyy session through the official UI entry."""
+    target = datetime.combine(datetime.now().date(), bot.parse_time(args.target_time))
+    target_ts = target.timestamp()
+    provider = providers.build_provider(cfg)
+    ok0, why0 = False, "缺少登录态文件"
+    try:
+        _p, _text, record = bot.load_auth(base, cfg)
+        ok0, why0, _st = bot.check_auth_window(record, cfg, target_ts, provider=provider)
+    except (FileNotFoundError, ValueError) as exc:
+        why0 = str(exc)
+    if ok0 and not args.force:
+        log.info("现有登录态已覆盖 %s 窗口，无需界面刷新", args.target_time)
+        return 0
+    if ok0 and args.force:
+        log.info("已要求强制刷新登录态；开始读取微信当前登录")
+    else:
+        log.info("新版登录态不满足 %s 目标窗口：%s；开始刷新微信登录", args.target_time, why0)
+    hwnd = ensure_wechat_window(cfg)
+    win = prepare_window(hwnd)
+    if not (_zxsyy_page_present() or _zxsyy_login_present()):
+        log_wechat_window_state("当前微信未停在新版预约页")
+        navigate_to_seat_page(hwnd, win)
+        if not _wait_for_seat_page(30.0):
+            log_wechat_window_state("打开座位预约页后")
+            raise RefreshError("打开座位预约后未识别到新版预约页或统一身份认证登录页")
+
+    clicked = False
+    stale_tab_clicked = False
+    loop_started = time.time()
+    deadline = time.time() + 75.0
+    while time.time() < deadline:
+        if not clicked and _zxsyy_login_present():
+            clicked = _click_zxsyy_wechat_login()
+            if clicked:
+                time.sleep(2.0)
+        if refresh_session_from_memory(cfg, base, target_ts, required=False):
+            return 0
+        # A page left open from an earlier day still looks like 「预约」 but its
+        # token may already be expired.  A read-only tab click makes the SPA
+        # call the API; on 401 its own request wrapper reLaunches library-login
+        # and leads to the CAS page where the WeChat icon can mint a new token.
+        if not stale_tab_clicked and _zxsyy_page_present() and time.time() - loop_started > 2.0:
+            point = _ocr_find_wechat_text("我的预约", allow_extra=True)
+            if point is not None:
+                log.info("当前登录态未通过校验，点击底部「我的预约」触发官方重新登录")
+                _uia().Click(int(point[0]), int(point[1]), waitTime=0.4)
+                stale_tab_clicked = True
+                time.sleep(2.0)
+                continue
+        if not clicked and _zxsyy_page_present():
+            # The page may already be logged in through an existing WeChat/CAS
+            # session; give the frontend a little time to persist its token.
+            time.sleep(1.0)
+        else:
+            time.sleep(1.2)
+    if _zxsyy_login_present():
+        raise RefreshError("统一身份认证登录页仍停留，未能通过微信图标完成登录；可能需要在微信中确认授权")
+    raise RefreshError("刷新后仍未读到覆盖目标的新版登录态；请保持微信预约页打开后重试")
 
 
 # ---------------------------------------------------------------- cookie extraction
@@ -932,11 +1075,11 @@ def capture_failure_screenshot(base: Path):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="独立刷新电脑微信预约 Cookie（不依赖 DSH）")
+    ap = argparse.ArgumentParser(description="独立刷新电脑微信预约登录态（不依赖 DSH）")
     ap.add_argument("--config", default=str(ROOT / "config.json"))
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--target-time", default="17:00:00")
-    ap.add_argument("--force", action="store_true", help="即使现有 Cookie 已覆盖目标也走界面")
+    ap.add_argument("--force", action="store_true", help="即使现有登录态已覆盖目标也走界面")
     args = ap.parse_args(argv)
 
     cfg_path = Path(args.config).resolve()
@@ -954,7 +1097,7 @@ def main(argv=None):
             root_log.addHandler(sh)
         cfg = bot.read_config(cfg_path)
         log.info("开始独立检查微信登录刷新：target=%s", args.target_time)
-        rc = ensure_cookie(cfg, base, args)
+        rc = ensure_session(cfg, base, args) if bot.is_token_provider(cfg) else ensure_cookie(cfg, base, args)
         log.info("独立刷新结束，退出码 %s", rc)
         return rc
     except Exception as exc:  # noqa: BLE001

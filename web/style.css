@@ -405,6 +405,7 @@ body {
 .sw.supervise { background: #fe9b4b; border-color: #fe9b4b; }
 .sw.free { background: #fff; border-color: #d8dee9; }
 .sw.mine { background: #53b175; border-color: #53b175; }
+.sw.reserved { background: #53b175; border-color: #53b175; }
 .sw.selected { background: #3d9bfe; border-color: #3d9bfe; }
 .sw.entrance { background: #93c5fd; border-color: #93c5fd; }
 
@@ -445,6 +446,7 @@ body {
 .seat.away { background: #dadada; border-color: #c9c9ce; color: #fff; cursor: default; }
 .seat.supervise { background: #fe9b4b; border-color: #e99a1c; color: #fff; cursor: default; }
 .seat.mine { background: #53b175; border-color: #46a369; color: #fff; cursor: default; }
+.seat.reserved { background: #53b175; border-color: #46a369; color: #fff; cursor: default; }
 .seat.free:hover { border-color: var(--primary); color: var(--primary); }
 .seat.selected {
   background: #3d9bfe; border-color: #2588ef; color: #fff;

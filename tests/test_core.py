@@ -21,7 +21,9 @@ from tests.mock_server import FIXTURE
 
 
 def make_cfg(**overrides):
-    cfg = bot.normalise_config({})
+    # 旧协议回归测试显式选择 seat-lib profile；新版 ncu_zxsyy 的测试在
+    # tests/test_zxsyy.py，默认配置本身也由那里断言。
+    cfg = bot.normalise_config({"api": {"provider": "ncu"}})
     for k, v in overrides.items():
         cfg[k] = v
     return cfg

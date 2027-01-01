@@ -18,7 +18,7 @@ import threading
 import time
 import webbrowser
 from collections import Counter, deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -30,6 +30,7 @@ import bot  # noqa: E402
 import cookie_utils  # noqa: E402
 import login_guard  # noqa: E402
 import providers  # noqa: E402
+import session_utils  # noqa: E402
 
 
 def _application_dir() -> Path:
@@ -69,22 +70,32 @@ def save_config(cfg: dict) -> None:
 
 
 def _cookie_info(cfg: dict) -> dict:
-    """Snapshot metadata only; never put cookie values in API responses."""
+    """Snapshot metadata only; never put Cookie/token values in API responses.
+
+    Kept under the legacy ``cookie_*``/``has_cookie`` keys so the existing UI
+    can consume both login styles; new clients may also read ``auth_kind``.
+    """
     out = {
         "has_cookie": False, "cookie_mtime": None, "cookie_exp": None,
         "cookie_expiry_known": False, "cookie_expiry_source": "unknown",
         "cookie_expired": False, "cookie_expires_in": None,
     }
     try:
-        path = bot.resolve_cookie_path(BASE, cfg)
+        provider = providers.build_provider(cfg)
+        out["auth_kind"] = provider.auth_mode
+        path = bot.resolve_auth_path(BASE, cfg)
     except Exception:
         return out
     if not path.exists():
         return out
     try:
         text = path.read_text(encoding="utf-8-sig")
-        bundle = cookie_utils.parse_cookie_text(text)
-        st = cookie_utils.cookie_status(bundle, cfg.get("cookie_expires_at"))
+        if provider.auth_mode == "token":
+            auth = session_utils.parse_session_text(text)
+            st = session_utils.session_status(auth, cfg)
+        else:
+            bundle = cookie_utils.parse_cookie_text(text)
+            st = cookie_utils.cookie_status(bundle, cfg.get("cookie_expires_at"))
         out.update({
             "has_cookie": True,
             "cookie_mtime": datetime.fromtimestamp(path.stat().st_mtime).strftime("%m-%d %H:%M"),
@@ -160,6 +171,8 @@ class State:
                     "provider": provider.key, "label": provider.label,
                     "base_url": provider.base_url, "transport": provider.transport,
                     "graphql_url": provider.graphql_url, "login_url": provider.login_url,
+                    "api_url": provider.api_url or provider.graphql_url,
+                    "auth_mode": provider.auth_mode,
                 }
             except Exception as exc:  # bad config should be visible, not crash polling
                 api_view = {"provider": str((cfg.get("api") or {}).get("provider") or "?"),
@@ -205,16 +218,19 @@ def _run_worker_today_original(opts):
         bot.keep_awake()
         st.set_phase("checking")
         st.add_log("演练开始：绝不调用预约 mutation" if dry_run else "任务开始")
-        path, cookie_text, bundle = bot.load_cookie(BASE, st.config)
+        path, cookie_text, bundle = bot.load_auth(BASE, st.config)
         client = bot.Client.from_config(st.config, cookie_text)
         provider = client.provider
+        if providers.is_new_ncu(provider):
+            client.res_date = None
+            client.build_id = int(opts.get("build_id") or st.config.get("build_id") or 0)
 
         me = client.me()
         if bot.err_code(me) or not providers.extract_user(me):
-            msg = f"Cookie 失效：{bot.err_msg(me) or '未返回 currentUser'}"
+            msg = f"{bot.auth_label(provider)}失效：{bot.err_msg(me) or '未返回 currentUser'}"
             st.set_login(False, msg=msg)
             if not dry_run:
-                bot.notify(st.config, "Cookie 已过期", msg)
+                bot.notify(st.config, f"{bot.auth_label(provider)}已过期", msg)
             raise RuntimeError(msg)
         cu = providers.extract_user(me)
         name = cu.get("user_student_name") or cu.get("user_nick") or "已登录"
@@ -233,7 +249,8 @@ def _run_worker_today_original(opts):
                 st.offset = client.offset
             st.add_log(f"对时完成，偏差 {client.offset:+.3f}s（HTTP Date 精度约 1s）")
             if not dry_run:
-                ok, why, _st = cookie_utils.check_cookie_window(bundle, st.config, target_dt.timestamp())
+                ok, why, _st = bot.check_auth_window(
+                    bundle, st.config, target_dt.timestamp(), provider=provider)
                 if not ok:
                     raise RuntimeError(why)
             target_local = target_dt.timestamp() - client.offset
@@ -318,24 +335,29 @@ def _run_worker_today_original(opts):
 
 
 def _run_worker_tomorrow(opts):
-    """Worker for the official 明日预约 (prereserve.save) mode shown in the UI."""
+    """Worker for next-day booking (new REST resDate or legacy prereserve.save)."""
     st = state
     dry_run = bool(opts.get("dry_run"))
     try:
         bot.keep_awake()
         st.set_phase("checking")
-        st.add_log("明日预约演练开始：绝不调用 save mutation" if dry_run else "明日预约任务开始")
-        _path, cookie_text, bundle = bot.load_cookie(BASE, st.config)
+        st.add_log("明日预约演练开始：绝不发送预约请求" if dry_run else "明日预约任务开始")
+        _path, cookie_text, bundle = bot.load_auth(BASE, st.config)
         client = bot.Client.from_config(st.config, cookie_text)
-        if "pre_layout" not in client.provider.operations:
-            raise RuntimeError("当前 API profile 没有明日预约（prereserve）接口")
+        provider = client.provider
+        if not providers.supports_tomorrow(provider):
+            raise RuntimeError("当前 API profile 没有明日预约接口")
+        tomorrow_date = (datetime.now().date() + timedelta(days=1)).isoformat()
+        if providers.is_new_ncu(provider):
+            client.res_date = tomorrow_date
+            client.build_id = int(opts.get("build_id") or st.config.get("build_id") or 0)
         me = client.me()
         cu = providers.extract_user(me)
         if bot.err_code(me) or not cu:
-            msg = f"Cookie 失效：{bot.err_msg(me) or '未返回 currentUser'}"
+            msg = f"{bot.auth_label(provider)}失效：{bot.err_msg(me) or '未返回 currentUser'}"
             st.set_login(False, msg=msg)
             if not dry_run:
-                bot.notify(st.config, "Cookie 已过期", msg)
+                bot.notify(st.config, f"{bot.auth_label(provider)}已过期", msg)
             raise RuntimeError(msg)
         name = cu.get("user_student_name") or cu.get("user_nick") or "已登录"
         st.set_login(True, name=name, msg="已登录")
@@ -348,7 +370,29 @@ def _run_worker_tomorrow(opts):
         advance = int(opts["advance_ms"])
         lib_id = int(opts["lib_id"])
 
-        if not dry_run:
+        if not dry_run and providers.is_new_ncu(provider):
+            current = client.my_reserve()
+            if bot.is_auth_error(current):
+                st.set_login(False, msg="登录态已失效")
+                raise RuntimeError("登录态已失效：" + bot.err_msg(current))
+            if str(current.get("code")) == "200":
+                records = ((current.get("data") or {}).get("records") or [])
+                existing = next((x for x in records if isinstance(x, dict)
+                                 and str(x.get("resDate") or "") == tomorrow_date
+                                 and not x.get("clockoutTime")), None)
+                if existing is not None:
+                    st.add_log("已有明日预约，未重复提交：" + bot.short_json(existing, 220))
+                    with st.lock:
+                        st.result = {
+                            "ok": True, "seat": str(existing.get("seat") or ""),
+                            "reason": "already", "message": "次日已有预约，未重复提交",
+                            "dry_run": False, "at": datetime.now().strftime("%H:%M:%S"),
+                        }
+                    st.set_phase("done")
+                    return
+            else:
+                st.add_log("读取已有明日预约失败，继续尝试并在成功后复核：" + bot.err_msg(current), "warning")
+        elif not dry_run:
             st_raw = client.prereserve_status()
             if bot.err_code(st_raw) == 40001:
                 st.set_login(False, msg="Cookie 已失效")
@@ -375,7 +419,8 @@ def _run_worker_tomorrow(opts):
                 st.offset = client.offset
             st.add_log(f"对时完成，偏差 {client.offset:+.3f}s（HTTP Date 精度约 1s）")
             if not dry_run:
-                ok, why, _cst = cookie_utils.check_cookie_window(bundle, st.config, target_dt.timestamp())
+                ok, why, _cst = bot.check_auth_window(
+                    bundle, st.config, target_dt.timestamp(), provider=provider)
                 if not ok:
                     raise RuntimeError(why)
             target_local = target_dt.timestamp() - client.offset
@@ -394,7 +439,11 @@ def _run_worker_tomorrow(opts):
             raise InterruptedError
         st.set_phase("prefetch")
         st.add_log("获取明日预约座位图…")
-        lay, raw = client.prereserve_layout(lib_id)
+        if providers.is_new_ncu(provider):
+            st.add_log(f"获取新版明日座位图（spaceId={lib_id}，resDate={tomorrow_date}）…")
+            lay, raw = client.layout(lib_id, 0)
+        else:
+            lay, raw = client.prereserve_layout(lib_id)
         if lay is None:
             raise RuntimeError("明日预约座位图获取失败：" + bot.short_json(raw, 260))
         prefs = opts.get("seat_preferences") or st.config.get("seat_preferences") or []
@@ -412,7 +461,10 @@ def _run_worker_tomorrow(opts):
         cfg.update({
             "lib_id": lib_id, "tomorrow_advance_ms": advance,
             "max_attempts": int(opts["max_attempts"]), "prefetch_seconds": prefetch,
+            "build_id": int(opts.get("build_id") or st.config.get("build_id") or 0),
         })
+        if providers.is_new_ncu(provider):
+            cfg["_res_date"] = tomorrow_date
 
         def on_result(res):
             with st.lock:
@@ -467,7 +519,7 @@ def run_worker(opts):
 
 def require_cookie():
     try:
-        return bot.load_cookie(BASE, state.config)
+        return bot.load_auth(BASE, state.config)
     except FileNotFoundError as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -551,7 +603,8 @@ def api_check(_body):
         return {"ok": True, "login": {"ok": False, "msg": msg}}
     name = _login_name(cu)
     state.set_login(True, name=name, msg="已登录")
-    state.add_log(f"登录有效：{name}（{cu.get('user_student_no') or ''}）")
+    student_no = cu.get("user_student_no") or ""
+    state.add_log(f"登录有效：{name}" + (f"（{student_no}）" if student_no else ""))
     return {"ok": True, "login": {
         "ok": True, "name": name,
         "student_no": cu.get("user_student_no") or "",
@@ -590,8 +643,8 @@ def _python_for_login_refresh():
 
 
 def api_refresh_login(_body):
-    """In-app「更新登录」button: locally run the official WeChat OAuth click
-    flow, then reload/verify cookie.txt.  No separate manual program."""
+    """In-app「更新登录」button: run the official WeChat entry flow locally,
+    then reload/verify the new token session (or legacy Cookie)."""
     if state.busy:
         raise RuntimeError("当前正在执行抢座任务，请等它结束再更新登录")
     hm = datetime.now().strftime("%H:%M")
@@ -627,8 +680,8 @@ def api_refresh_login(_body):
             raise RuntimeError("更新登录失败：" + (detail[:300] or f"退出码 {cp.returncode}"))
         result = api_check({})
         if not result.get("login", {}).get("ok"):
-            raise RuntimeError("Cookie 已刷新但登录校验仍未通过：" + str(result.get("login", {}).get("msg") or ""))
-        state.add_log("微信登录已更新并重新验证成功")
+            raise RuntimeError("登录态已刷新但校验仍未通过：" + str(result.get("login", {}).get("msg") or ""))
+        state.add_log("已更新微信登录并重新验证成功")
         return {
             "ok": True, "login": result["login"],
             "message": "登录已更新并验证成功" if before_expired else "当前登录已有效，无需更新",
@@ -647,6 +700,20 @@ def _booking_mode(body) -> str:
 def api_libs(_body):
     c = _client_from_cookie()
     mode = _booking_mode(_body)
+    if providers.is_new_ncu(c.provider):
+        c.res_date = ((datetime.now().date() + timedelta(days=1)).isoformat()
+                      if mode == "tomorrow" else None)
+        libs, raw = c.libs()
+        if not libs:
+            msg = bot.err_msg(raw) or "场馆列表为空"
+            if bot.is_auth_error(raw):
+                state.set_login(False, msg=msg)
+            raise RuntimeError(f"场馆列表为空：{msg}")
+        data = [{**x, "mode": mode} for x in libs]
+        with state.lock:
+            state.libs = data
+        state.add_log(f"{'明日预约' if mode == 'tomorrow' else '当天'}场馆列表已刷新，共 {len(data)} 个")
+        return {"ok": True, "libs": data, "mode": mode}
     libs, raw = c.libs()
     if not libs:
         msg = bot.err_msg(raw) or "场馆列表为空"
@@ -699,7 +766,13 @@ def api_layout(body):
     if not lib_id:
         raise ValueError("请先选择场馆")
     lib_type = _bounded_int(body, "lib_type", 0, -10, 10)
-    if mode == "tomorrow":
+    if providers.is_new_ncu(c.provider):
+        c.build_id = _bounded_int(body, "build_id", state.config.get("build_id", 0),
+                                  0, 2_147_483_647)
+        c.res_date = ((datetime.now().date() + timedelta(days=1)).isoformat()
+                      if mode == "tomorrow" else None)
+        lay, raw = c.layout(lib_id, 0)
+    elif mode == "tomorrow":
         lay, raw = c.prereserve_layout(lib_id)
     else:
         lay, raw = c.layout(lib_id, lib_type)
@@ -712,6 +785,7 @@ def api_layout(body):
         "ok": True, "mode": mode, "total": lay.get("seats_total") or len(seats),
         "candidates": len(cands), "sample": [s.get("name") for s in cands[:12]],
         "status_counts": bot.seat_counts(seats, c.provider),
+        "res_date": lay.get("res_date") or "",
     }
 
 
@@ -725,6 +799,8 @@ def normalize_seat(provider, s: dict) -> dict:
     return {
         "key": s.get("key"), "name": str(s.get("name") or "").strip(),
         "x": s.get("x"), "y": s.get("y"), "type": s.get("type"),
+        "width": s.get("width"), "height": s.get("height"),
+        "rotation": s.get("rotation") or 0,
         "raw": raw_int, "seat": real,
         "state": providers.seat_state(provider, s) if real else providers.furniture_state(provider, s),
     }
@@ -737,7 +813,13 @@ def api_seatmap(body):
     if not lib_id:
         raise ValueError("请先选择场馆")
     lib_type = _bounded_int(body, "lib_type", 0, -10, 10)
-    if mode == "tomorrow":
+    if providers.is_new_ncu(c.provider):
+        c.build_id = _bounded_int(body, "build_id", state.config.get("build_id", 0),
+                                  0, 2_147_483_647)
+        c.res_date = ((datetime.now().date() + timedelta(days=1)).isoformat()
+                      if mode == "tomorrow" else None)
+        lay, raw = c.layout(lib_id, 0)
+    elif mode == "tomorrow":
         lay, raw = c.prereserve_layout(lib_id)
     else:
         lay, raw = c.layout(lib_id, lib_type)
@@ -760,6 +842,7 @@ def api_seatmap(body):
         "total": lay.get("seats_total") or sum(counts.values()),
         "seats_left": counts.get("free", 0),
         "status_counts": dict(counts), "seats": valid, "fetched_at": time.time(),
+        "res_date": lay.get("res_date") or "",
     }
 
 
@@ -784,12 +867,17 @@ def api_start(body):
         raise RuntimeError(f"API 配置错误：{exc}") from exc
     lib_id = _bounded_int(body, "lib_id", state.config.get("lib_id", 0), 1, 2_147_483_647)
     lib_type = _bounded_int(body, "lib_type", state.config.get("lib_type", 0), -10, 10)
+    build_id = (_bounded_int(body, "build_id", state.config.get("build_id", 0),
+                             0, 2_147_483_647)
+                if providers.is_new_ncu(provider) else 0)
+    if providers.is_new_ncu(provider) and not build_id:
+        raise RuntimeError("缺少 build_id；请先点「刷新场馆」并重新选择场馆")
     prefs = validate_preferences(body.get("seat_preferences") or state.config.get("seat_preferences"))
     now_mode = bool(body.get("now"))
     dry_run = bool(body.get("dry_run"))
     if mode == "tomorrow":
-        if "pre_layout" not in provider.operations:
-            raise RuntimeError("当前 API profile 没有明日预约（prereserve）接口")
+        if not providers.supports_tomorrow(provider):
+            raise RuntimeError("当前 API profile 没有明日预约接口")
         default_time = state.config.get("tomorrow_trigger_time") or "17:00:00"
         default_advance = state.config.get("tomorrow_advance_ms", 0)
     else:
@@ -816,13 +904,14 @@ def api_start(body):
     import providers as _providers  # local name avoids confusing the module with local variable
     assert isinstance(provider, _providers.Provider)
     if not dry_run:
-        ok, why, cst = cookie_utils.check_cookie_window(
-            bundle, state.config, None if now_mode else target_dt.timestamp()
+        ok, why, cst = bot.check_auth_window(
+            bundle, state.config, None if now_mode else target_dt.timestamp(),
+            provider=provider,
         )
         if not ok:
             raise RuntimeError(why)
         if not cst["known"]:
-            state.add_log("Cookie 无到期元数据；已允许启动，但会在真正提交前实时校验登录。", "warning")
+            state.add_log("登录态无到期元数据；已允许启动，但会在真正提交前实时校验登录。", "warning")
 
     # Basic structural validation before persisting.
     for key in ("pushplus_token", "wecom_webhook"):
@@ -830,7 +919,8 @@ def api_start(body):
             raise RuntimeError(f"config.{key} 必须是字符串")
 
     opts = {
-        "lib_id": lib_id, "lib_type": lib_type, "time": time_str, "now": now_mode,
+        "lib_id": lib_id, "lib_type": lib_type, "build_id": build_id,
+        "time": time_str, "now": now_mode,
         "dry_run": dry_run, "advance_ms": advance, "max_attempts": attempts,
         "prefetch_seconds": prefetch, "seat_preferences": prefs, "mode": mode,
     }
@@ -838,7 +928,8 @@ def api_start(body):
         if state.busy:  # re-check atomically: two simultaneous POST /api/start must not both win
             raise RuntimeError("已有任务在运行，请先停止")
         state.config.update({
-            "lib_id": lib_id, "lib_type": lib_type, "booking_mode": mode,
+            "lib_id": lib_id, "lib_type": lib_type, "build_id": build_id,
+            "booking_mode": mode,
             "max_attempts": attempts, "prefetch_seconds": prefetch,
             "seat_preferences": prefs,
         })
@@ -886,7 +977,8 @@ def api_config_save(body):
         "wechat_exe", "login_refresh_failure_popup",
         "trigger_time", "advance_ms", "prefetch_seconds", "max_attempts",
         "tomorrow_trigger_time", "tomorrow_advance_ms", "booking_mode",
-        "lib_id", "lib_type", "cookie_expires_at",
+        "lib_id", "lib_type", "build_id", "cookie_expires_at", "session_file",
+        "planned_end_time",
     }
     with state.lock:
         cfg = copy.deepcopy(state.config)
@@ -913,7 +1005,14 @@ def api_config_save(body):
             if "prefetch_seconds" in body:
                 cfg["prefetch_seconds"] = _bounded_int(body, "prefetch_seconds", cfg["prefetch_seconds"], 0, 3600)
             cfg["cookie_file"] = str(cfg.get("cookie_file") or "cookie.txt")
-            bot.resolve_cookie_path(BASE, cfg)
+            cfg["session_file"] = str(cfg.get("session_file") or "zxsyy_session.json")
+            try:
+                bot.resolve_auth_path(BASE, cfg)
+            except (ValueError, bot.ConfigError):
+                # A stale cookie_file/session_file from the other profile must
+                # not make saving unrelated settings impossible.
+                if "session_file" in body or "cookie_file" in body:
+                    raise
             cov = cookie_utils.parse_expiry_value(cfg.get("cookie_expires_at"))
             if cfg.get("cookie_expires_at") not in ("", None) and cov is None:
                 raise ValueError("cookie_expires_at 需要 ISO 时间（如 2026-12-24T16:30:00+08:00）或 unix 秒")
@@ -921,6 +1020,13 @@ def api_config_save(body):
                 cfg["lib_id"] = _bounded_int(body, "lib_id", 0, 0, 2_147_483_647)
             if "lib_type" in body:
                 cfg["lib_type"] = _bounded_int(body, "lib_type", 0, -10, 10)
+            if "build_id" in body:
+                cfg["build_id"] = _bounded_int(body, "build_id", 0, 0, 2_147_483_647)
+            if "planned_end_time" in body:
+                value = str(cfg.get("planned_end_time") or "").strip()
+                if value:
+                    bot.parse_time(value)
+                cfg["planned_end_time"] = value
         except (ValueError, TypeError, bot.ConfigError) as exc:
             raise RuntimeError(str(exc)) from exc
         state.config = cfg
